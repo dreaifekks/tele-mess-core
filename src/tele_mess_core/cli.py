@@ -55,6 +55,43 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     add_config_arg(sub.add_parser("init-db", help="Initialize the SQLite archive"))
+
+    upgrade_parser = sub.add_parser(
+        "upgrade-db",
+        help="Run phased offline schema upgrade, optional raw_json/operation cleanup, and VACUUM INTO compaction",
+    )
+    add_config_arg(upgrade_parser, visible=True)
+    upgrade_parser.add_argument("--batch-size", type=int, default=5000, help="Row batch size for phased migration updates")
+    upgrade_parser.add_argument(
+        "--clear-expired-raw-json",
+        action="store_true",
+        help="Clear expired messages.raw_json in the same migration pass",
+    )
+    upgrade_parser.add_argument(
+        "--retention-days",
+        type=int,
+        help="Retention days when --clear-expired-raw-json is set. Defaults to storage.raw_json_retention_days.",
+    )
+    upgrade_parser.add_argument(
+        "--clear-plain-text-raw-json",
+        action="store_true",
+        help="Clear non-imported Telegram plain-text messages.raw_json in the same migration pass",
+    )
+    upgrade_parser.add_argument(
+        "--prune-ok-operations-days",
+        type=int,
+        help="Delete operation_events with status='ok' older than this many days",
+    )
+    upgrade_parser.add_argument(
+        "--vacuum-into",
+        help="Write a verified compacted SQLite copy to this path via VACUUM INTO",
+    )
+    upgrade_parser.add_argument(
+        "--replace",
+        action="store_true",
+        help="Atomically replace the configured archive database with the verified --vacuum-into file",
+    )
+
     add_config_arg(
         sub.add_parser(
             "serve-api",
@@ -133,8 +170,45 @@ def main(argv: list[str] | None = None) -> int:
     add_config_arg(cleanup_parser)
     cleanup_parser.add_argument("--retention-days", type=int, help="Days of messages.raw_json to keep. Defaults to storage.raw_json_retention_days.")
     cleanup_parser.add_argument("--cutoff-sent-at", help="Explicit sent_at cutoff; raw_json older than this value is cleared.")
+    cleanup_parser.add_argument("--clear-plain-text", action="store_true", help="Also clear non-imported Telegram plain-text messages.raw_json")
+    cleanup_parser.add_argument("--clear-user-raw", action="store_true", help="Also clear users.raw_json")
+    cleanup_parser.add_argument("--prune-ok-operations-days", type=int, help="Also prune operation_events with status='ok' older than N days")
     cleanup_parser.add_argument("--dry-run", action="store_true", help="Report eligible rows without modifying the database")
-    cleanup_parser.add_argument("--vacuum", action="store_true", help="Run VACUUM after cleanup so the database file shrinks immediately")
+    cleanup_parser.add_argument("--no-upgrade", action="store_true", help="Inspect or clean an existing v22+ database without running Schema v23 migration")
+    cleanup_parser.add_argument("--vacuum", action="store_true", help="Run in-place VACUUM after cleanup")
+    cleanup_parser.add_argument("--vacuum-into", help="Write a verified compacted SQLite copy via VACUUM INTO instead of in-place VACUUM")
+
+    cleanup_pkg_parser = sub.add_parser(
+        "cleanup-daily-packages",
+        help="Prune expired daily-packages intermediate files while keeping SQLite reports and points",
+    )
+    add_config_arg(cleanup_pkg_parser, visible=True)
+    cleanup_pkg_parser.add_argument("--retention-days", type=int, default=14, help="Days of completed daily package directories to keep. Defaults to 14.")
+    cleanup_pkg_parser.add_argument("--cutoff-finished-at", help="Explicit ISO timestamp cutoff for package/summary completion age")
+    cleanup_pkg_parser.add_argument("--dry-run", action="store_true", help="Report eligible package runs without deleting files")
+    cleanup_pkg_parser.add_argument(
+        "--no-upgrade",
+        action="store_true",
+        help="Operate on an existing v22+ database without running Schema v23 migration first",
+    )
+
+    cleanup_media_parser = sub.add_parser(
+        "cleanup-media",
+        help="Audit/quarantine/delete unreferenced media files and hardlink-dedup identical referenced files (dry-run by default)",
+    )
+    add_config_arg(cleanup_media_parser, visible=True)
+    cleanup_media_parser.add_argument(
+        "--unreferenced",
+        choices=("report", "quarantine", "delete"),
+        default="report",
+        help="How to handle regular files under media/ not referenced by media_files, pending jobs, or retained packages",
+    )
+    cleanup_media_parser.add_argument("--quarantine-dir", help="Destination directory when --unreferenced=quarantine")
+    cleanup_media_parser.add_argument("--dedup-hardlinks", action="store_true", help="Hardlink-deduplicate identical referenced media files on the same filesystem")
+    cleanup_media_parser.add_argument("--apply", action="store_true", help="Execute mutations (defaults to dry-run when omitted)")
+    cleanup_media_parser.add_argument("--dry-run", action="store_true", help="Explicitly run in dry-run mode")
+    cleanup_media_parser.add_argument("--no-upgrade", action="store_true", help="Operate on an existing v22+ database without running Schema v23 migration")
+    cleanup_media_parser.add_argument("--allow-empty-archive", action="store_true", help="Allow quarantine/delete of unreferenced media even when the archive has 0 messages and 0 tracked media")
 
     cleanup_schedule_parser = sub.add_parser("raw-json-cleanup-schedule", help="Install or remove the system raw JSON cleanup timer")
     add_config_arg(cleanup_schedule_parser)
@@ -183,11 +257,57 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "paths":
         print(json.dumps(_paths_payload(path_selection, config), ensure_ascii=False, indent=2))
         return 0
+
+    is_maintenance_command = args.command in {
+        "upgrade-db",
+        "cleanup-daily-packages",
+        "cleanup-raw-json",
+        "cleanup-media",
+    }
+    if is_maintenance_command:
+        db_candidate = config.storage.database.expanduser()
+        if not db_candidate.is_file() or db_candidate.stat().st_size == 0:
+            print(
+                f"Archive database not found or empty: {db_candidate}\n"
+                "Verify storage.database or run init-db before executing maintenance commands.",
+                file=sys.stderr,
+            )
+            return 2
+
     logger = setup_logging(config.logging)
 
-    store = ArchiveStore(config.storage.database)
-    store.initialize()
-    _sync_configured_accounts(store, config)
+    if args.command == "upgrade-db":
+        _upgrade_db(config, args)
+        return 0
+
+    is_maintenance_dry_run = bool(
+        (args.command == "cleanup-daily-packages" and bool(args.dry_run))
+        or (args.command == "cleanup-raw-json" and bool(args.dry_run))
+        or (args.command == "cleanup-media" and (bool(args.dry_run) or not bool(args.apply)))
+    )
+    skip_schema_upgrade = bool(
+        args.command in {"cleanup-daily-packages", "cleanup-raw-json", "cleanup-media"}
+        and (bool(getattr(args, "no_upgrade", False)) or is_maintenance_dry_run)
+    )
+    store = ArchiveStore(
+        config.storage.database,
+        _hold_shared_lock=not is_maintenance_dry_run,
+        create_if_missing=not is_maintenance_command,
+        read_only=is_maintenance_dry_run,
+    )
+    try:
+        if skip_schema_upgrade:
+            store.validate_compatible_without_upgrade(
+                min_version=22,
+                read_only=is_maintenance_dry_run,
+            )
+        else:
+            store.initialize()
+            if not is_maintenance_dry_run:
+                _sync_configured_accounts(store, config)
+    except Exception:
+        store.close()
+        raise
 
     try:
         if args.command == "init-db":
@@ -220,6 +340,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "cleanup-raw-json":
             _cleanup_raw_json(config, store, args)
+            return 0
+        if args.command == "cleanup-daily-packages":
+            _cleanup_daily_packages(config, store, args)
+            return 0
+        if args.command == "cleanup-media":
+            _cleanup_media(config, store, args)
             return 0
         if args.command == "raw-json-cleanup-schedule":
             _raw_json_cleanup_schedule(config, args)
@@ -660,7 +786,62 @@ def _cleanup_raw_json(config: AppConfig, store: ArchiveStore, args: argparse.Nam
         cutoff_sent_at=args.cutoff_sent_at,
         dry_run=bool(args.dry_run),
         vacuum=bool(args.vacuum),
+        vacuum_into_path=args.vacuum_into,
+        clear_plain_text=bool(args.clear_plain_text),
+        clear_user_raw=bool(args.clear_user_raw),
+        prune_ok_operations_days=args.prune_ok_operations_days,
     )
+    print(json.dumps(item, ensure_ascii=False, indent=2, default=str))
+
+
+def _cleanup_daily_packages(config: AppConfig, store: ArchiveStore, args: argparse.Namespace) -> None:
+    from tele_mess_core.maintenance import cleanup_daily_packages
+
+    item = cleanup_daily_packages(
+        store,
+        config,
+        retention_days=int(args.retention_days),
+        cutoff_finished_at=args.cutoff_finished_at,
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps(item, ensure_ascii=False, indent=2, default=str))
+
+
+def _cleanup_media(config: AppConfig, store: ArchiveStore, args: argparse.Namespace) -> None:
+    from tele_mess_core.maintenance import cleanup_media_files
+
+    dry_run = True if args.dry_run else (not bool(args.apply))
+    item = cleanup_media_files(
+        store,
+        config,
+        unreferenced_action=str(args.unreferenced),
+        quarantine_dir=args.quarantine_dir,
+        dedup_hardlinks=bool(args.dedup_hardlinks),
+        dry_run=dry_run,
+        allow_empty_archive=bool(getattr(args, "allow_empty_archive", False)),
+    )
+    print(json.dumps(item, ensure_ascii=False, indent=2, default=str))
+
+
+def _upgrade_db(config: AppConfig, args: argparse.Namespace) -> None:
+    from tele_mess_core.maintenance import upgrade_and_compact_database
+
+    item = upgrade_and_compact_database(
+        config,
+        batch_size=int(args.batch_size),
+        clear_expired_raw_json=bool(args.clear_expired_raw_json),
+        retention_days=args.retention_days,
+        clear_plain_text_raw_json=bool(args.clear_plain_text_raw_json),
+        prune_ok_operations_days=args.prune_ok_operations_days,
+        vacuum_into_path=args.vacuum_into,
+        replace_database=bool(args.replace),
+    )
+    store = ArchiveStore(config.storage.database)
+    try:
+        store.initialize()
+        _sync_configured_accounts(store, config)
+    finally:
+        store.close()
     print(json.dumps(item, ensure_ascii=False, indent=2, default=str))
 
 

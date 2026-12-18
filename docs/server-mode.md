@@ -88,6 +88,7 @@ telegram:
   media_download:
     retries: 2
     retry_delay_seconds: 1.0
+    max_file_size_mb: 100
   accounts:
     - account_id: "main"
       api_id: 123456
@@ -181,7 +182,7 @@ Clients should store the last consumed event cursor. Rows are keyed by
 5. Save `next_cursor`.
 6. Repeat while `has_more` is true.
 
-Clients can also call `GET /sync/events` if they need raw event history.
+Clients can also call `GET /sync/events` to inspect the latest state-transition projection per message after a cursor (intermediate per-message updates coalesce to the newest `seq`).
 
 Deleted messages are represented as message rows with `deleted_at` set.
 

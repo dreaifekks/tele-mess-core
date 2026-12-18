@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone as dt_timezone
+from contextlib import contextmanager
 import functools
 import json
+import os
 import re
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import shutil
 import sqlite3
 import threading
+import time
 import uuid
 from importlib import resources
 from pathlib import Path
@@ -35,7 +42,15 @@ from tele_mess_core.models import (
     UserRecord,
     utc_now_iso,
 )
-from tele_mess_core.archive.migrations import _migration_20, _migration_21, apply_migrations, outbox_send_random_id
+from tele_mess_core.archive.migrations import (
+    LAST_EVENT_SEQ_META,
+    V23_DEFAULT_BATCH_SIZE,
+    _migration_20,
+    _migration_21,
+    apply_migrations,
+    migrate_v23_phased,
+    outbox_send_random_id,
+)
 from tele_mess_core.media import (
     classify_media_type,
     media_file_extension,
@@ -46,9 +61,10 @@ from tele_mess_core.media import (
 )
 
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 UPGRADE_PENDING_META = "upgrade_pending"
 LEGACY_SCHEMA_BASELINE = 12
+_RACY_MTIME_WINDOW_NS = 50_000_000
 
 # Compact message projection shared by the read-only message queries; a topic's
 # origin_title is prefixed with its parent group title.
@@ -80,14 +96,112 @@ _MESSAGE_VIEW_JOINS = """
 class ArchiveStore:
     """SQLite-backed message archive."""
 
-    def __init__(self, database_path: str | Path):
+    def __init__(
+        self,
+        database_path: str | Path,
+        *,
+        _hold_shared_lock: bool = True,
+        create_if_missing: bool = True,
+        read_only: bool = False,
+    ):
         self.database_path = Path(database_path)
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self._is_memory = str(database_path) == ":memory:"
+        self._create_if_missing = bool(create_if_missing) and not bool(read_only)
+        self._read_only = bool(read_only)
+        if not self._is_memory:
+            resolved_db = self.database_path.expanduser()
+            if not self._create_if_missing:
+                if not resolved_db.is_file() or resolved_db.stat().st_size == 0:
+                    raise FileNotFoundError(f"Archive database does not exist or is empty: {resolved_db}")
+            else:
+                self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._state_lock = threading.RLock()
         self._connections: set[sqlite3.Connection] = set()
+        self._pkg_media_refs_cache: dict[Path, tuple[int, int, frozenset[str]]] = {}
+        self._pkg_dir_walk_cache: dict[Path, tuple[dict[Path, int], frozenset[Path]]] = {}
         self._closed = False
+        self._shared_lock_fd: int | None = None
+        if _hold_shared_lock and not self._read_only and not self._is_memory and fcntl is not None:
+            self.database_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self._maintenance_lock_path(self.database_path)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+            except Exception:
+                os.close(fd)
+                raise
+            self._shared_lock_fd = fd
         self._conn
+
+    @staticmethod
+    def _maintenance_lock_path(database_path: Path) -> Path:
+        resolved = database_path.expanduser().resolve()
+        return resolved.parent / f".{resolved.name}.maintenance.lock"
+
+    @classmethod
+    @contextmanager
+    def acquire_exclusive_maintenance_lock(cls, database_path: str | Path):
+        db_path = Path(database_path).expanduser().resolve()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if fcntl is None:  # pragma: no cover
+            yield
+            return
+        lock_path = cls._maintenance_lock_path(db_path)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(
+                    f"Cannot replace active database while another connection is open: {db_path}"
+                ) from exc
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def enter_exclusive_maintenance_mode(self) -> None:
+        """Acquire and hold SQLite EXCLUSIVE locking mode on the current connection."""
+        with self._lock:
+            conn = self._conn
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("PRAGMA busy_timeout = 1500")
+            conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+            try:
+                conn.execute("BEGIN EXCLUSIVE")
+                conn.commit()
+            except sqlite3.OperationalError as exc:
+                conn.execute("PRAGMA locking_mode = NORMAL")
+                conn.execute("PRAGMA busy_timeout = 30000")
+                raise RuntimeError(
+                    f"Cannot replace active database while another connection is open: {self.database_path}"
+                ) from exc
+
+    def prepare_for_exclusive_replacement(self) -> None:
+        """Retire -wal/-shm via DELETE mode, then hold EXCLUSIVE lock with in-memory journal across os.replace."""
+        with self._lock:
+            conn = self._conn
+            if conn.in_transaction:
+                conn.commit()
+            try:
+                mode_row = conn.execute("PRAGMA journal_mode = DELETE").fetchone()
+            except sqlite3.OperationalError as exc:
+                raise RuntimeError(
+                    f"Cannot retire WAL before replacing database while another connection is open: {self.database_path}"
+                ) from exc
+            if mode_row is None or str(mode_row[0]).lower() != "delete":
+                raise RuntimeError(f"Unexpected journal_mode before database replacement: {mode_row[0] if mode_row else None}")
+            mem_row = conn.execute("PRAGMA journal_mode = MEMORY").fetchone()
+            if mem_row is None or str(mem_row[0]).lower() != "memory":
+                raise RuntimeError(
+                    f"Unexpected in-memory journal_mode before database replacement: {mem_row[0] if mem_row else None}"
+                )
+            conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+            conn.execute("BEGIN EXCLUSIVE")
 
     @property
     def _lock(self) -> threading.RLock:
@@ -98,11 +212,19 @@ class ArchiveStore:
         return lock
 
     def _open_connection(self, *, timeout: float = 30.0, busy_timeout_ms: int = 30000) -> sqlite3.Connection:
-        connection = sqlite3.connect(str(self.database_path), check_same_thread=False, timeout=timeout)
+        if not self._is_memory and (self._read_only or not self._create_if_missing):
+            mode = "ro" if self._read_only else "rw"
+            uri = f"{self.database_path.expanduser().resolve().as_uri()}?mode={mode}"
+            connection = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=timeout)
+        else:
+            connection = sqlite3.connect(str(self.database_path), check_same_thread=False, timeout=timeout)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
-        connection.execute("PRAGMA synchronous = NORMAL")
+        if self._read_only:
+            connection.execute("PRAGMA query_only = ON")
+        else:
+            connection.execute("PRAGMA synchronous = NORMAL")
         connection.create_function("tmc_media_filename", 1, media_filename, deterministic=True)
         connection.create_function("tmc_media_file_extension", 1, media_file_extension, deterministic=True)
         connection.create_function("tmc_media_type", 3, classify_media_type, deterministic=True)
@@ -132,8 +254,18 @@ class ArchiveStore:
             self._closed = True
             connections = list(self._connections)
             self._connections.clear()
-        for connection in connections:
-            connection.close()
+            lock_fd = self._shared_lock_fd
+            self._shared_lock_fd = None
+        try:
+            for connection in connections:
+                connection.close()
+        finally:
+            if lock_fd is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
 
     def close_thread_connection(self) -> None:
         connection = getattr(self._local, "connection", None)
@@ -148,20 +280,54 @@ class ArchiveStore:
             with self._state_lock:
                 self._connections.discard(connection)
 
-    def initialize(self) -> None:
+    def validate_compatible_without_upgrade(self, *, min_version: int = 22, read_only: bool = False) -> int:
+        """Verify an existing archive is at least `min_version` without running schema migrations."""
+        with self._lock:
+            existing = self._validate_existing_schema_version()
+            if existing < min_version:
+                raise RuntimeError(
+                    f"Database schema version {existing} is older than required version {min_version}; "
+                    "run upgrade-db or initialize without --no-upgrade first."
+                )
+            if self.get_meta(UPGRADE_PENDING_META) is not None:
+                raise RuntimeError("Database has an unfinished schema upgrade (upgrade_pending=1)")
+            if not read_only:
+                self._conn.execute("PRAGMA journal_mode = WAL")
+            else:
+                self._conn.execute("PRAGMA query_only = ON")
+            return existing
+
+    def initialize(
+        self,
+        *,
+        raw_json_cutoff_sent_at: str | None = None,
+        clear_plain_text_raw_json: bool = False,
+        migration_batch_size: int = V23_DEFAULT_BATCH_SIZE,
+    ) -> None:
         """Create or upgrade the archive schema; a current database is left untouched."""
         with self._lock:
             existing_schema_version = self._validate_existing_schema_version()
             self._conn.execute("PRAGMA journal_mode = WAL")
+            want_extra_cleanup = clear_plain_text_raw_json or (raw_json_cutoff_sent_at is not None)
             if (
                 existing_schema_version == SCHEMA_VERSION
                 and self.get_meta(UPGRADE_PENDING_META) is None
                 and self._has_schema_objects()
+                and not want_extra_cleanup
             ):
                 # An open of an earlier release interrupted after its last
                 # migration can leave the archive without its ID.
+                changed = False
                 if self.get_meta("database_id") is None:
                     self.set_meta("database_id", str(uuid.uuid4()))
+                    changed = True
+                if self.get_meta(LAST_EVENT_SEQ_META) is None:
+                    max_row = self._conn.execute(
+                        "SELECT COALESCE(MAX(event_seq), 0) FROM messages WHERE event_seq > 0"
+                    ).fetchone()
+                    self.set_meta(LAST_EVENT_SEQ_META, str(int(max_row[0]) if max_row else 0))
+                    changed = True
+                if changed:
                     self._conn.commit()
                 return
             is_empty = self._conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
@@ -170,6 +336,8 @@ class ArchiveStore:
                     self._conn.executescript(_schema_sql())
                     if self.get_meta("database_id") is None:
                         self.set_meta("database_id", str(uuid.uuid4()))
+                    if self.get_meta(LAST_EVENT_SEQ_META) is None:
+                        self.set_meta(LAST_EVENT_SEQ_META, "0")
                     self.set_meta("schema_version", str(SCHEMA_VERSION))
                     self._conn.execute("DELETE FROM meta WHERE key = ?", (UPGRADE_PENDING_META,))
                     self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -180,22 +348,42 @@ class ArchiveStore:
                 return
 
             if str(self.database_path) != ":memory:":
-                self._initialize_exclusive_upgrade(existing_schema_version)
+                self._initialize_exclusive_upgrade(
+                    existing_schema_version,
+                    raw_json_cutoff_sent_at=raw_json_cutoff_sent_at,
+                    clear_plain_text_raw_json=clear_plain_text_raw_json,
+                    migration_batch_size=migration_batch_size,
+                )
                 return
 
-            try:
-                self._upgrade_schema(existing_schema_version)
-                if self.get_meta("database_id") is None:
-                    self.set_meta("database_id", str(uuid.uuid4()))
-                self.set_meta("schema_version", str(SCHEMA_VERSION))
-                self._conn.execute("DELETE FROM meta WHERE key = ?", (UPGRADE_PENDING_META,))
-                self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                self._conn.commit()
-            except Exception:
-                self._conn.rollback()
-                raise
+            with self._without_secure_delete_unlocked():
+                try:
+                    self._upgrade_schema(
+                        existing_schema_version,
+                        commit_batches=False,
+                        raw_json_cutoff_sent_at=raw_json_cutoff_sent_at,
+                        clear_plain_text_raw_json=clear_plain_text_raw_json,
+                        migration_batch_size=migration_batch_size,
+                    )
+                    if self.get_meta("database_id") is None:
+                        self.set_meta("database_id", str(uuid.uuid4()))
+                    self.set_meta("schema_version", str(SCHEMA_VERSION))
+                    self._conn.execute("DELETE FROM meta WHERE key = ?", (UPGRADE_PENDING_META,))
+                    self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                    self._conn.commit()
+                except Exception:
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
+                    raise
 
-    def _initialize_exclusive_upgrade(self, existing_schema_version: int) -> None:
+    def _initialize_exclusive_upgrade(
+        self,
+        existing_schema_version: int,
+        *,
+        raw_json_cutoff_sent_at: str | None = None,
+        clear_plain_text_raw_json: bool = False,
+        migration_batch_size: int = V23_DEFAULT_BATCH_SIZE,
+    ) -> None:
         """Hold an exclusive SQLite lock across a schema upgrade so active older services are never broken."""
         conn = self._conn
         conn.execute("PRAGMA busy_timeout = 1500")
@@ -210,7 +398,13 @@ class ArchiveStore:
                 "while another process has the database open; stop running services before upgrading."
             ) from exc
         try:
-            self._upgrade_schema(existing_schema_version)
+            self._upgrade_schema(
+                existing_schema_version,
+                commit_batches=True,
+                raw_json_cutoff_sent_at=raw_json_cutoff_sent_at,
+                clear_plain_text_raw_json=clear_plain_text_raw_json,
+                migration_batch_size=migration_batch_size,
+            )
             if self.get_meta("database_id") is None:
                 self.set_meta("database_id", str(uuid.uuid4()))
             self.set_meta("schema_version", str(SCHEMA_VERSION))
@@ -224,7 +418,15 @@ class ArchiveStore:
         finally:
             self.close_thread_connection()
 
-    def _upgrade_schema(self, existing_schema_version: int) -> None:
+    def _upgrade_schema(
+        self,
+        existing_schema_version: int,
+        *,
+        commit_batches: bool = True,
+        raw_json_cutoff_sent_at: str | None = None,
+        clear_plain_text_raw_json: bool = False,
+        migration_batch_size: int = V23_DEFAULT_BATCH_SIZE,
+    ) -> None:
         tables_sql, object_statements = _schema_sql_parts()
         message_fts_existed = self._has_table("message_fts")
         if self._has_table("messages") and not self._has_column("messages", "account_id"):
@@ -237,15 +439,33 @@ class ArchiveStore:
         self._conn.commit()
         self._ensure_current_schema()
         current_version = self.get_meta("schema_version")
-        apply_migrations(
-            self._conn,
-            max(int(current_version) if current_version else existing_schema_version, LEGACY_SCHEMA_BASELINE),
-            SCHEMA_VERSION,
+        effective_version = max(
+            int(current_version) if current_version else existing_schema_version,
+            LEGACY_SCHEMA_BASELINE,
         )
+        if effective_version < 22:
+            if self._conn.in_transaction:
+                self._conn.commit()
+            apply_migrations(self._conn, effective_version, 22)
+            effective_version = 22
+        migrate_v23_phased(
+            self._conn,
+            commit_batches=commit_batches,
+            batch_size=migration_batch_size,
+            raw_json_cutoff_sent_at=raw_json_cutoff_sent_at,
+            clear_plain_text_raw_json=clear_plain_text_raw_json,
+        )
+        effective_version = max(effective_version, 23)
+        if effective_version < SCHEMA_VERSION:
+            if self._conn.in_transaction:
+                self._conn.commit()
+            apply_migrations(self._conn, effective_version, SCHEMA_VERSION)
         # Replacing the triggers and checking the index share one write
         # transaction with the final version stamp in initialize(), so no
         # message can be written while the full-text triggers are missing.
-        self._conn.execute("BEGIN IMMEDIATE")
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
+        self._conn.execute("DROP INDEX IF EXISTS idx_messages_deleted")
         for trigger in ("messages_ai", "messages_ad", "messages_au"):
             self._conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         for statement in object_statements:
@@ -257,8 +477,14 @@ class ArchiveStore:
         """Whether every table, index, and trigger of the snapshot exists; an older
         release recreated them on each open, so an interrupted open can leave one missing."""
         existing = {str(row[0]) for row in self._conn.execute("SELECT name FROM sqlite_master")}
+        if "events" in existing or "idx_messages_deleted" in existing:
+            return False
         if not (
             _schema_object_names() <= existing
+            and self._has_column("messages", "event_seq")
+            and self._has_column("messages", "last_event_type")
+            and self._has_column("messages", "last_event_at")
+            and self._has_column("messages", "is_imported")
             and self._has_column("delivery_outbox", "claim_token")
             and self._has_column("delivery_outbox", "send_random_id")
             and self._has_column("media_download_jobs", "replace_existing")
@@ -567,27 +793,29 @@ class ArchiveStore:
                 }
                 pending_rows = self._conn.execute(
                     """
-                    SELECT job_id, status, pending_file_path
+                    SELECT job_id, status, claim_token, pending_file_path
                     FROM media_download_jobs
                     WHERE source = ? AND account_id = ?
                       AND pending_file_path IS NOT NULL
                     """,
                     (source, account_id),
                 ).fetchall()
+                post_commit_account_jobs: list[tuple[str, int]] = []
                 for row in pending_rows:
-                    remaining = self._clear_pending_path_value_unlocked(row["pending_file_path"])
+                    remaining = self._filter_unreferenced_pending_paths_unlocked(row["pending_file_path"])
                     if remaining is None:
                         self._conn.execute(
                             "UPDATE media_download_jobs SET pending_file_path = NULL WHERE job_id = ?",
                             (row["job_id"],),
                         )
                     else:
+                        next_tok = int(row["claim_token"]) + (1 if str(row["status"]) == "downloading" else 0)
                         self._conn.execute(
                             """
                             UPDATE media_download_jobs
                             SET status = 'canceled',
                                 replace_existing = 0,
-                                claim_token = CASE WHEN status = 'downloading' THEN claim_token + 1 ELSE claim_token END,
+                                claim_token = ?,
                                 pending_file_path = ?,
                                 next_attempt_at = NULL,
                                 last_error = 'account deleted with pending file cleanup',
@@ -596,8 +824,9 @@ class ArchiveStore:
                                 completed_at = COALESCE(completed_at, ?)
                             WHERE job_id = ?
                             """,
-                            (remaining, now, now, row["job_id"]),
+                            (next_tok, remaining, now, now, row["job_id"]),
                         )
+                        post_commit_account_jobs.append((str(row["job_id"]), next_tok))
                 for sql in (
                     "DELETE FROM account_auth WHERE source = ? AND account_id = ?",
                     "DELETE FROM origins WHERE source = ? AND account_id = ?",
@@ -615,6 +844,14 @@ class ArchiveStore:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
+        for jid, tok in post_commit_account_jobs:
+            cleared, _unlinked = self.cleanup_media_download_pending_path(
+                jid,
+                expected_claim_token=tok,
+                require_downloading=False,
+            )
+            if cleared:
+                deleted += 1
         if source == SOURCE_TELEGRAM:
             self.cleanup_orphan_media_staging_dirs(
                 account_id=account_id,
@@ -1545,22 +1782,45 @@ class ArchiveStore:
             for row in rows
         ]
 
+    def _allocate_event_seq_unlocked(self) -> int:
+        if not self._conn.in_transaction:
+            raise RuntimeError("_allocate_event_seq_unlocked requires an active write transaction")
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = ?",
+            (LAST_EVENT_SEQ_META,),
+        ).fetchone()
+        current = 0
+        if row is not None and row["value"] is not None:
+            try:
+                current = max(0, int(row["value"]))
+            except (TypeError, ValueError):
+                current = 0
+        if current <= 0:
+            max_row = self._conn.execute(
+                "SELECT COALESCE(MAX(event_seq), 0) FROM messages WHERE event_seq > 0"
+            ).fetchone()
+            current = max(current, int(max_row[0]) if max_row is not None else 0)
+        next_seq = current + 1
+        self._conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (LAST_EVENT_SEQ_META, str(next_seq)),
+        )
+        return next_seq
+
     def upsert_message(self, message: MessageRecord, event_type: str) -> int:
-        payload = _message_payload(message)
         now = message.ingested_at or utc_now_iso()
         with self._lock:
-            self._upsert_message_row_unlocked(message, event_type, now)
-            event_seq = self._insert_event(
-                source=message.source,
-                account_id=message.account_id,
-                event_type=event_type,
-                chat_id=message.chat_id,
-                message_id=message.message_id,
-                event_at=now,
-                payload=payload,
-            )
-            self._conn.commit()
-            return event_seq
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                event_seq = self._allocate_event_seq_unlocked()
+                self._upsert_message_row_unlocked(message, event_type, now, event_seq=event_seq)
+                self._conn.commit()
+                return event_seq
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
 
     def upsert_message_if_policy_enabled(
         self,
@@ -1578,6 +1838,7 @@ class ArchiveStore:
         update_capture_cursor: bool = False,
     ) -> tuple[int, dict[str, Any]] | None:
         """Atomically resolve effective backup policy, build the message from it, and insert/update in one write transaction."""
+        pending_cleanup_job: tuple[str, int] | None = None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1598,7 +1859,6 @@ class ArchiveStore:
                     self._conn.rollback()
                     return None
                 message = build_record(effective_policy)
-                payload = _message_payload(message)
                 now = message.ingested_at or utc_now_iso()
                 prev_row = self._conn.execute(
                     """
@@ -1620,20 +1880,15 @@ class ArchiveStore:
                     and (message.edited_at is None or str(message.edited_at) < prev_edited_at)
                 )
                 accepted_edited_at = prev_edited_at if is_stale_edit else (message.edited_at or prev_edited_at)
-                self._upsert_message_row_unlocked(message, event_type, now)
-                event_seq = self._insert_event(
-                    source=message.source,
-                    account_id=message.account_id,
-                    event_type=event_type,
-                    chat_id=message.chat_id,
-                    message_id=message.message_id,
-                    event_at=now,
-                    payload=payload,
-                )
+                event_seq = self._allocate_event_seq_unlocked()
+                self._upsert_message_row_unlocked(message, event_type, now, event_seq=event_seq)
                 if build_media_job is not None and not is_stale_edit and not prev_deleted:
                     job_spec = build_media_job(effective_policy, message)
                     should_replace = has_newer_edit or (event_type == "edit")
-                    if job_spec is not None:
+                    if job_spec is not None and bool(job_spec.get("only_if_replace")) and not should_replace:
+                        job_spec = None
+                    skip_reason = str(job_spec.get("skip_reason") or "") if job_spec is not None else ""
+                    if job_spec is not None and not skip_reason:
                         self._enqueue_media_download_job_unlocked(
                             source=message.source,
                             account_id=message.account_id,
@@ -1647,13 +1902,34 @@ class ArchiveStore:
                             target_edited_at=accepted_edited_at,
                             now=now,
                         )
+                    elif skip_reason:
+                        supersede_flag = (
+                            bool(job_spec["supersede_existing_media"])
+                            if (job_spec is not None and "supersede_existing_media" in job_spec)
+                            else should_replace
+                        )
+                        pending_cleanup_job = self._record_skipped_media_job_unlocked(
+                            source=message.source,
+                            account_id=message.account_id,
+                            chat_id=message.chat_id,
+                            message_id=message.message_id,
+                            topic_id=int(message.topic_id or 0),
+                            media_kind=job_spec.get("media_kind") if job_spec else message.media_kind,
+                            is_sticker_like=bool(job_spec.get("is_sticker_like", False)) if job_spec else False,
+                            max_attempts=int(job_spec.get("max_attempts", 8)) if job_spec else 8,
+                            target_edited_at=accepted_edited_at,
+                            reason=skip_reason,
+                            supersede_existing_media=supersede_flag,
+                            now=now,
+                        )
                     elif should_replace:
-                        self._invalidate_media_jobs_on_edit_unlocked(
+                        pending_cleanup_job = self._invalidate_media_jobs_on_edit_unlocked(
                             source=message.source,
                             account_id=message.account_id,
                             chat_id=message.chat_id,
                             message_id=message.message_id,
                             reason="media_removed_on_edit",
+                            supersede_existing_media=not bool(message.has_media),
                             now=now,
                         )
                 if chat_record is not None:
@@ -1674,11 +1950,18 @@ class ArchiveStore:
                         now,
                     )
                 self._conn.commit()
-                return event_seq, effective_policy
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
+        if pending_cleanup_job is not None:
+            self.cleanup_media_download_pending_path(
+                pending_cleanup_job[0],
+                expected_claim_token=pending_cleanup_job[1],
+                require_downloading=False,
+                expected_generation=expected_generation,
+            )
+        return event_seq, effective_policy
 
     def get_message(
         self,
@@ -1703,16 +1986,23 @@ class ArchiveStore:
             return None
         return _row_to_dict(row, json_fields={"reactions_json", "raw_json"}, bool_fields={"has_media"})
 
-    def _upsert_message_row_unlocked(self, message: MessageRecord, event_type: str, now: str) -> None:
+    def _upsert_message_row_unlocked(
+        self,
+        message: MessageRecord,
+        event_type: str,
+        now: str,
+        *,
+        event_seq: int,
+    ) -> None:
         self._conn.execute(
             """
             INSERT INTO messages(
               source, account_id, chat_id, message_id, topic_id, sender_id, sender_name, sender_username,
               sent_at, edited_at, ingested_at, deleted_at, text, has_media, media_kind,
               grouped_id, reply_to_message_id, forward_from_id, forward_from_name, permalink,
-              reactions_json, raw_json, version
+              reactions_json, raw_json, version, event_seq, last_event_type, last_event_at, is_imported
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, ?)
             ON CONFLICT(source, account_id, chat_id, message_id) DO UPDATE SET
               topic_id = excluded.topic_id,
               sender_id = excluded.sender_id,
@@ -1777,11 +2067,24 @@ class ArchiveStore:
                 ELSE COALESCE(excluded.reactions_json, messages.reactions_json)
               END,
               raw_json = CASE
+                WHEN (messages.is_imported = 1 OR excluded.is_imported = 1)
+                  AND excluded.raw_json IS NULL
+                THEN messages.raw_json
                 WHEN messages.edited_at IS NULL
                   OR (excluded.edited_at IS NOT NULL AND excluded.edited_at >= messages.edited_at)
                 THEN excluded.raw_json ELSE messages.raw_json
               END,
-              version = messages.version + 1
+              version = messages.version + 1,
+              event_seq = excluded.event_seq,
+              last_event_type = excluded.last_event_type,
+              last_event_at = CASE
+                WHEN excluded.ingested_at >= messages.ingested_at THEN NULL
+                ELSE excluded.ingested_at
+              END,
+              is_imported = CASE
+                WHEN messages.is_imported = 1 OR excluded.is_imported = 1 THEN 1
+                ELSE 0
+              END
             """,
             (
                 message.source,
@@ -1806,6 +2109,9 @@ class ArchiveStore:
                 message.permalink,
                 message.reactions_json,
                 message.raw_json,
+                event_seq,
+                event_type,
+                1 if event_type == "import" else 0,
                 event_type,
             ),
         )
@@ -1822,6 +2128,7 @@ class ArchiveStore:
     ) -> list[int]:
         at = event_at or utc_now_iso()
         seqs: list[int] = []
+        post_commit_cleanups: list[tuple[str, int]] = []
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1833,35 +2140,37 @@ class ArchiveStore:
                     self._conn.rollback()
                     return []
                 for message_id in message_ids:
-                    cur = self._conn.execute(
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM messages WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?",
+                        (source, account_id, chat_id, message_id),
+                    ).fetchone()
+                    if exists is None:
+                        continue
+                    seq = self._allocate_event_seq_unlocked()
+                    self._conn.execute(
                         """
                         UPDATE messages
-                        SET deleted_at = ?, ingested_at = ?, version = version + 1
+                        SET deleted_at = ?,
+                            ingested_at = ?,
+                            version = version + 1,
+                            event_seq = ?,
+                            last_event_type = 'delete',
+                            last_event_at = NULL
                         WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
                         """,
-                        (at, at, source, account_id, chat_id, message_id),
+                        (at, at, seq, source, account_id, chat_id, message_id),
                     )
-                    if cur.rowcount == 0:
-                        continue
-                    self._cancel_pending_media_jobs_for_message_unlocked(
-                        source=source,
-                        account_id=account_id,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        reason="message_deleted",
-                        now=at,
-                    )
-                    seqs.append(
-                        self._insert_event(
+                    post_commit_cleanups.extend(
+                        self._cancel_pending_media_jobs_for_message_unlocked(
                             source=source,
                             account_id=account_id,
-                            event_type="delete",
                             chat_id=chat_id,
                             message_id=message_id,
-                            event_at=at,
-                            payload=raw_payload or {"message_id": message_id},
+                            reason="message_deleted",
+                            now=at,
                         )
                     )
+                    seqs.append(seq)
                 if seqs:
                     self._conn.commit()
                 else:
@@ -1870,6 +2179,13 @@ class ArchiveStore:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
+        for cleanup_job_id, cleanup_token in post_commit_cleanups:
+            self.cleanup_media_download_pending_path(
+                cleanup_job_id,
+                expected_claim_token=cleanup_token,
+                require_downloading=False,
+                expected_generation=expected_generation,
+            )
         return seqs
 
     def mark_deleted_without_chat(
@@ -1907,6 +2223,7 @@ class ArchiveStore:
         at = event_at or utc_now_iso()
         seqs: list[int] = []
         resolved: dict[int, int] = {}
+        post_commit_cleanups: list[tuple[str, int]] = []
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1939,34 +2256,32 @@ class ArchiveStore:
                     chat_id = next(iter(combined_chat_ids))
                     resolved[message_id] = chat_id
                     if chat_id in db_chat_ids:
+                        seq = self._allocate_event_seq_unlocked()
                         cur = self._conn.execute(
                             """
                             UPDATE messages
-                            SET deleted_at = ?, ingested_at = ?, version = version + 1
+                            SET deleted_at = ?,
+                                ingested_at = ?,
+                                version = version + 1,
+                                event_seq = ?,
+                                last_event_type = 'delete',
+                                last_event_at = NULL
                             WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
                             """,
-                            (at, at, source, account_id, chat_id, message_id),
+                            (at, at, seq, source, account_id, chat_id, message_id),
                         )
                         if cur.rowcount > 0:
-                            self._cancel_pending_media_jobs_for_message_unlocked(
-                                source=source,
-                                account_id=account_id,
-                                chat_id=chat_id,
-                                message_id=message_id,
-                                reason="message_deleted",
-                                now=at,
-                            )
-                            seqs.append(
-                                self._insert_event(
+                            post_commit_cleanups.extend(
+                                self._cancel_pending_media_jobs_for_message_unlocked(
                                     source=source,
                                     account_id=account_id,
-                                    event_type="delete",
                                     chat_id=chat_id,
                                     message_id=message_id,
-                                    event_at=at,
-                                    payload=raw_payload or {"message_id": message_id},
+                                    reason="message_deleted",
+                                    now=at,
                                 )
                             )
+                            seqs.append(seq)
                 if seqs:
                     self._conn.commit()
                 else:
@@ -1975,6 +2290,13 @@ class ArchiveStore:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
+        for cleanup_job_id, cleanup_token in post_commit_cleanups:
+            self.cleanup_media_download_pending_path(
+                cleanup_job_id,
+                expected_claim_token=cleanup_token,
+                require_downloading=False,
+                expected_generation=expected_generation,
+            )
         return seqs, resolved
 
     def update_reactions(
@@ -2000,25 +2322,26 @@ class ArchiveStore:
                 ):
                     self._conn.rollback()
                     return None
-                cur = self._conn.execute(
-                    """
-                    UPDATE messages
-                    SET reactions_json = ?, ingested_at = ?, version = version + 1
-                    WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
-                    """,
-                    (reactions_json, at, source, account_id, chat_id, message_id),
-                )
-                if cur.rowcount == 0:
+                exists = self._conn.execute(
+                    "SELECT 1 FROM messages WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?",
+                    (source, account_id, chat_id, message_id),
+                ).fetchone()
+                if exists is None:
                     self._conn.rollback()
                     return None
-                seq = self._insert_event(
-                    source=source,
-                    account_id=account_id,
-                    event_type="reaction",
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    event_at=at,
-                    payload=raw_payload or {"reactions": reactions},
+                seq = self._allocate_event_seq_unlocked()
+                self._conn.execute(
+                    """
+                    UPDATE messages
+                    SET reactions_json = ?,
+                        ingested_at = ?,
+                        version = version + 1,
+                        event_seq = ?,
+                        last_event_type = 'reaction',
+                        last_event_at = NULL
+                    WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+                    """,
+                    (reactions_json, at, seq, source, account_id, chat_id, message_id),
                 )
                 self._conn.commit()
                 return seq
@@ -2062,8 +2385,14 @@ class ArchiveStore:
 
     def upsert_media_file(self, media_file: MediaFileRecord) -> None:
         with self._lock:
-            self._upsert_media_file_row_unlocked(media_file)
-            self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._upsert_media_file_row_unlocked(media_file)
+                self._conn.commit()
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
 
     def upsert_media_file_if_policy_allows(
         self,
@@ -2116,21 +2445,82 @@ class ArchiveStore:
         message_id: int,
         reason: str,
         now: str,
-    ) -> None:
-        self._conn.execute(
+    ) -> list[tuple[str, int]]:
+        rows = self._conn.execute(
             """
-            UPDATE media_download_jobs
-            SET status = 'canceled',
-                next_attempt_at = NULL,
-                last_error = ?,
-                error_code = ?,
-                updated_at = ?,
-                completed_at = ?
+            SELECT job_id, status, claim_token, pending_file_path
+            FROM media_download_jobs
             WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
-              AND status IN ('pending', 'retry')
+              AND status IN ('pending', 'retry', 'downloading')
             """,
-            (reason, reason, now, now, source, account_id, chat_id, message_id),
-        )
+            (source, account_id, chat_id, message_id),
+        ).fetchall()
+        cleanups: list[tuple[str, int]] = []
+        for row in rows:
+            status = str(row["status"])
+            new_token = int(row["claim_token"]) + (1 if status == "downloading" else 0)
+            remaining_pending = self._filter_unreferenced_pending_paths_unlocked(row["pending_file_path"])
+            self._conn.execute(
+                """
+                UPDATE media_download_jobs
+                SET status = 'canceled',
+                    claim_token = ?,
+                    replace_existing = 0,
+                    pending_file_path = ?,
+                    next_attempt_at = NULL,
+                    last_error = ?,
+                    error_code = ?,
+                    updated_at = ?,
+                    completed_at = ?
+                WHERE job_id = ?
+                """,
+                (new_token, remaining_pending, reason, reason, now, now, row["job_id"]),
+            )
+            if remaining_pending is not None:
+                cleanups.append((str(row["job_id"]), new_token))
+        return cleanups
+
+    def _supersede_message_media_files_unlocked(
+        self,
+        *,
+        source: str,
+        account_id: str,
+        chat_id: int,
+        message_id: int,
+        existing_pending_path: str | None = None,
+    ) -> tuple[str | None, int]:
+        """Transactionally remove message media_files rows and record paths for post-commit unlinking."""
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for p in _parse_pending_paths(existing_pending_path):
+            if p not in seen:
+                seen.add(p)
+                candidates.append(p)
+        old_rows = self._conn.execute(
+            """
+            SELECT file_path FROM media_files
+            WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+            ORDER BY file_index ASC
+            """,
+            (source, account_id, chat_id, message_id),
+        ).fetchall()
+        deleted_count = 0
+        if old_rows:
+            cur = self._conn.execute(
+                """
+                DELETE FROM media_files
+                WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+                """,
+                (source, account_id, chat_id, message_id),
+            )
+            deleted_count = max(cur.rowcount, 0)
+            for row in old_rows:
+                candidate = str(row["file_path"] or "")
+                if candidate and candidate not in seen:
+                    seen.add(candidate)
+                    candidates.append(candidate)
+        unreferenced = [c for c in candidates if not self._media_file_path_referenced_unlocked(c)]
+        return _encode_pending_paths(unreferenced), deleted_count
 
     def _invalidate_media_jobs_on_edit_unlocked(
         self,
@@ -2140,24 +2530,200 @@ class ArchiveStore:
         chat_id: int,
         message_id: int,
         reason: str,
+        supersede_existing_media: bool = False,
         now: str,
-    ) -> None:
+    ) -> tuple[str, int] | None:
+        existing_job = self._conn.execute(
+            """
+            SELECT job_id, status, claim_token, pending_file_path
+            FROM media_download_jobs
+            WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+            """,
+            (source, account_id, chat_id, message_id),
+        ).fetchone()
+        pending_path = str(existing_job["pending_file_path"]) if (existing_job and existing_job["pending_file_path"]) else None
+        if supersede_existing_media:
+            pending_path, _deleted_media = self._supersede_message_media_files_unlocked(
+                source=source,
+                account_id=account_id,
+                chat_id=chat_id,
+                message_id=message_id,
+                existing_pending_path=pending_path,
+            )
+        if existing_job is None:
+            if pending_path is not None:
+                job_id = f"mdj_{uuid.uuid4().hex[:12]}"
+                self._conn.execute(
+                    """
+                    INSERT INTO media_download_jobs(
+                      job_id, source, account_id, chat_id, message_id, topic_id, media_kind,
+                      is_sticker_like, replace_existing, target_edited_at, pending_file_path,
+                      status, attempts, max_attempts, claim_token,
+                      next_attempt_at, last_error, error_code, created_at, updated_at, completed_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0, NULL, 0, 0, NULL, ?, 'canceled', 0, 1, 0, NULL, ?, ?, ?, ?, ?)
+                    """,
+                    (job_id, source, account_id, int(chat_id), int(message_id), pending_path, reason, reason, now, now, now),
+                )
+                return (job_id, 0)
+            return None
+        status = str(existing_job["status"])
+        new_token = int(existing_job["claim_token"]) + (1 if status == "downloading" else 0)
+        if status in ("pending", "retry", "downloading") or supersede_existing_media:
+            self._conn.execute(
+                """
+                UPDATE media_download_jobs
+                SET status = 'canceled',
+                    claim_token = ?,
+                    replace_existing = 0,
+                    pending_file_path = ?,
+                    next_attempt_at = NULL,
+                    last_error = ?,
+                    error_code = ?,
+                    updated_at = ?,
+                    completed_at = ?
+                WHERE job_id = ?
+                """,
+                (new_token, pending_path, reason, reason, now, now, existing_job["job_id"]),
+            )
+            if pending_path is not None:
+                return (str(existing_job["job_id"]), new_token)
+        return None
+
+    def _record_skipped_media_job_unlocked(
+        self,
+        *,
+        source: str,
+        account_id: str,
+        chat_id: int,
+        message_id: int,
+        topic_id: int,
+        media_kind: str | None,
+        is_sticker_like: bool,
+        max_attempts: int,
+        target_edited_at: str | None,
+        reason: str,
+        supersede_existing_media: bool,
+        now: str,
+    ) -> tuple[str, int] | None:
+        existing_job = self._conn.execute(
+            """
+            SELECT job_id, status, claim_token, pending_file_path
+            FROM media_download_jobs
+            WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+            """,
+            (source, account_id, chat_id, message_id),
+        ).fetchone()
+        if not supersede_existing_media:
+            existing_file = self._conn.execute(
+                """
+                SELECT 1 FROM media_files
+                WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+                LIMIT 1
+                """,
+                (source, account_id, chat_id, message_id),
+            ).fetchone()
+            if existing_file is not None:
+                if existing_job is None or str(existing_job["status"]) not in ("pending", "retry", "downloading"):
+                    return None
+                new_token = int(existing_job["claim_token"]) + (1 if str(existing_job["status"]) == "downloading" else 0)
+                remaining_pending = self._filter_unreferenced_pending_paths_unlocked(existing_job["pending_file_path"])
+                self._conn.execute(
+                    """
+                    UPDATE media_download_jobs
+                    SET status = 'canceled',
+                        replace_existing = 0,
+                        pending_file_path = ?,
+                        claim_token = ?,
+                        next_attempt_at = NULL,
+                        last_error = ?,
+                        error_code = ?,
+                        updated_at = ?,
+                        completed_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (remaining_pending, new_token, reason, reason, now, now, existing_job["job_id"]),
+                )
+                return (str(existing_job["job_id"]), new_token) if remaining_pending is not None else None
+        pending_path = str(existing_job["pending_file_path"]) if (existing_job and existing_job["pending_file_path"]) else None
+        if supersede_existing_media:
+            pending_path, _deleted_media = self._supersede_message_media_files_unlocked(
+                source=source,
+                account_id=account_id,
+                chat_id=chat_id,
+                message_id=message_id,
+                existing_pending_path=pending_path,
+            )
+        sticker_flag = 1 if is_sticker_like else 0
+        attempts_limit = max(1, int(max_attempts))
+        if existing_job is not None:
+            new_token = int(existing_job["claim_token"]) + (1 if str(existing_job["status"]) == "downloading" else 0)
+            self._conn.execute(
+                """
+                UPDATE media_download_jobs
+                SET topic_id = ?,
+                    media_kind = ?,
+                    is_sticker_like = ?,
+                    replace_existing = 0,
+                    target_edited_at = ?,
+                    pending_file_path = ?,
+                    status = 'canceled',
+                    max_attempts = ?,
+                    claim_token = ?,
+                    next_attempt_at = NULL,
+                    last_error = ?,
+                    error_code = ?,
+                    updated_at = ?,
+                    completed_at = ?
+                WHERE job_id = ?
+                """,
+                (
+                    int(topic_id or 0),
+                    media_kind,
+                    sticker_flag,
+                    target_edited_at,
+                    pending_path,
+                    attempts_limit,
+                    new_token,
+                    reason,
+                    reason,
+                    now,
+                    now,
+                    existing_job["job_id"],
+                ),
+            )
+            return (str(existing_job["job_id"]), new_token) if pending_path is not None else None
+        job_id = f"mdj_{uuid.uuid4().hex[:12]}"
         self._conn.execute(
             """
-            UPDATE media_download_jobs
-            SET status = 'canceled',
-                claim_token = CASE WHEN status = 'downloading' THEN claim_token + 1 ELSE claim_token END,
-                replace_existing = 0,
-                next_attempt_at = NULL,
-                last_error = ?,
-                error_code = ?,
-                updated_at = ?,
-                completed_at = ?
-            WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
-              AND status IN ('pending', 'retry', 'downloading')
+            INSERT INTO media_download_jobs(
+              job_id, source, account_id, chat_id, message_id, topic_id, media_kind,
+              is_sticker_like, replace_existing, target_edited_at, pending_file_path,
+              status, attempts, max_attempts, claim_token,
+              next_attempt_at, last_error, error_code, created_at, updated_at, completed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'canceled', 0, ?, 0, NULL, ?, ?, ?, ?, ?)
             """,
-            (reason, reason, now, now, source, account_id, chat_id, message_id),
+            (
+                job_id,
+                source,
+                account_id,
+                int(chat_id),
+                int(message_id),
+                int(topic_id or 0),
+                media_kind,
+                sticker_flag,
+                target_edited_at,
+                pending_path,
+                attempts_limit,
+                reason,
+                reason,
+                now,
+                now,
+                now,
+            ),
         )
+        return (job_id, 0) if pending_path is not None else None
 
     def _media_file_path_referenced_unlocked(self, file_path: str) -> bool:
         row = self._conn.execute(
@@ -2691,7 +3257,16 @@ class ArchiveStore:
                     "SELECT 1 FROM media_download_jobs WHERE pending_file_path = ? AND job_id != ? LIMIT 1",
                     (pending_file_path, job_id),
                 ).fetchone()
-                if conflict_file is not None or conflict_job is not None:
+                multi_conflict = False
+                if conflict_job is None:
+                    multi_rows = self._conn.execute(
+                        "SELECT pending_file_path FROM media_download_jobs WHERE pending_file_path LIKE '[%' AND job_id != ?",
+                        (job_id,),
+                    ).fetchall()
+                    multi_conflict = any(
+                        pending_file_path in _parse_pending_paths(r[0]) for r in multi_rows
+                    )
+                if conflict_file is not None or conflict_job is not None or multi_conflict:
                     self._conn.rollback()
                     return "path_conflict"
                 cur = self._conn.execute(
@@ -2714,6 +3289,139 @@ class ArchiveStore:
                     self._conn.rollback()
                 raise
 
+    def prime_package_json_media_refs_cache(
+        self,
+        pkg_json: Path,
+        *,
+        mtime_ns: int,
+        size: int,
+        refs: Iterable[str],
+    ) -> None:
+        resolved = pkg_json.expanduser().resolve()
+        with self._state_lock:
+            self._pkg_media_refs_cache[resolved] = (int(mtime_ns), int(size), frozenset(refs))
+
+    def _discover_daily_root_package_jsons(self, daily_root: Path) -> set[Path]:
+        resolved_root = daily_root.expanduser().resolve()
+        if not resolved_root.is_dir():
+            with self._state_lock:
+                self._pkg_dir_walk_cache.pop(resolved_root, None)
+            return set()
+        with self._state_lock:
+            cached = self._pkg_dir_walk_cache.get(resolved_root)
+        now_ns = time.time_ns()
+        if cached is not None:
+            dir_mtimes, cached_files = cached
+            unchanged = bool(dir_mtimes)
+            for dpath, expected_mtime in dir_mtimes.items():
+                if expected_mtime + _RACY_MTIME_WINDOW_NS >= now_ns:
+                    unchanged = False
+                    break
+                try:
+                    cur_st = dpath.stat()
+                except OSError:
+                    unchanged = False
+                    break
+                if int(cur_st.st_mtime_ns) != expected_mtime:
+                    unchanged = False
+                    break
+            if unchanged:
+                return set(cached_files)
+
+        new_dir_mtimes: dict[Path, int] = {}
+        found_files: set[Path] = set()
+        for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d != ".quarantine"]
+            dpath = Path(dirpath)
+            try:
+                dst = dpath.stat()
+            except OSError:
+                continue
+            new_dir_mtimes[dpath] = int(dst.st_mtime_ns)
+            if "package.json" in filenames:
+                found_files.add((dpath / "package.json").resolve())
+        frozen_found = frozenset(found_files)
+        with self._state_lock:
+            self._pkg_dir_walk_cache[resolved_root] = (new_dir_mtimes, frozen_found)
+        return found_files
+
+    def _collect_package_json_media_refs_cached(self, pkg_json: Path) -> tuple[frozenset[str], str | None]:
+        resolved = pkg_json.expanduser().resolve()
+        try:
+            st = resolved.stat()
+        except FileNotFoundError:
+            with self._state_lock:
+                self._pkg_media_refs_cache.pop(resolved, None)
+            return frozenset(), None
+        except OSError as exc:
+            return frozenset(), str(exc)
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+        now_ns = time.time_ns()
+        with self._state_lock:
+            cached = self._pkg_media_refs_cache.get(resolved)
+        if (
+            cached is not None
+            and cached[0] == mtime_ns
+            and cached[1] == size
+            and mtime_ns + _RACY_MTIME_WINDOW_NS < now_ns
+        ):
+            return cached[2], None
+        refs, err = collect_package_json_media_refs(resolved)
+        if err is not None:
+            return frozenset(), err
+        frozen = frozenset(refs)
+        with self._state_lock:
+            self._pkg_media_refs_cache[resolved] = (mtime_ns, size, frozen)
+        return frozen, None
+
+    def _retained_daily_package_protected_paths_unlocked(
+        self,
+        candidates: list[str],
+        *,
+        extra_daily_roots: Iterable[Path] = (),
+    ) -> tuple[set[str], bool]:
+        if not candidates:
+            return set(), False
+        resolved_to_raw: dict[str, set[str]] = {}
+        for raw in candidates:
+            resolved_to_raw.setdefault(str(Path(raw).expanduser().resolve()), set()).add(raw)
+
+        pkg_files: set[Path] = set()
+        if self._has_table("daily_package_runs"):
+            rows = self._conn.execute(
+                "SELECT DISTINCT package_json_path, output_dir FROM daily_package_runs WHERE package_json_path IS NOT NULL OR output_dir IS NOT NULL"
+            ).fetchall()
+            for r in rows:
+                if r[0]:
+                    p = Path(str(r[0])).expanduser().resolve()
+                    if p.exists():
+                        pkg_files.add(p)
+                if r[1]:
+                    out_pkg = (Path(str(r[1])).expanduser().resolve() / "package.json").resolve()
+                    if out_pkg.exists():
+                        pkg_files.add(out_pkg)
+        daily_roots: list[Path] = []
+        if not self._is_memory:
+            daily_roots.append((self.database_path.expanduser().resolve().parent / "daily-packages").resolve())
+        for extra in extra_daily_roots:
+            resolved_extra = Path(extra).expanduser().resolve()
+            if resolved_extra not in daily_roots:
+                daily_roots.append(resolved_extra)
+        for root in daily_roots:
+            pkg_files.update(self._discover_daily_root_package_jsons(root))
+
+        protected_raw: set[str] = set()
+        for pkg_json in pkg_files:
+            refs, err = self._collect_package_json_media_refs_cached(pkg_json)
+            if err is not None:
+                # Never unlink or forget candidates when an active/retained package.json is unreadable.
+                return set(), True
+            for ref in refs:
+                if ref in resolved_to_raw:
+                    protected_raw.update(resolved_to_raw[ref])
+        return protected_raw, False
+
     def cleanup_media_download_pending_path(
         self,
         job_id: str,
@@ -2722,11 +3430,12 @@ class ArchiveStore:
         require_downloading: bool = True,
         stale_seconds: float | None = None,
         expected_generation: int | None = None,
+        is_external_protected: Callable[[str], bool] | None = None,
     ) -> tuple[bool, str | None]:
-        """Unlink an uncommitted pending_file_path and clear SQLite only once removal is confirmed.
+        """Unlink uncommitted/superseded pending_file_path(s) and clear SQLite only once removal is confirmed.
 
-        Returns `(cleared_or_absent, unlinked_path)`. When `cleared_or_absent` is False,
-        the pending path could not be unlinked and remains recorded for a future retry.
+        Paths currently referenced in `media_files` or by a retained daily `package.json` are
+        left untouched on disk and cleared from `pending_file_path`.
         """
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -2764,13 +3473,37 @@ class ArchiveStore:
                     if str(row["updated_at"]) > stale_before:
                         self._conn.rollback()
                         return True, None
-                candidate = str(row["pending_file_path"])
-                referenced = self._media_file_path_referenced_unlocked(candidate)
-                if not referenced:
-                    if not _unlink_file_confirmed(candidate):
-                        self._conn.rollback()
-                        return False, None
-                if status == "canceled" and error_code == "account_deleted":
+
+                candidates = _parse_pending_paths(str(row["pending_file_path"]))
+                pkg_protected, has_unreadable_pkg = self._retained_daily_package_protected_paths_unlocked(candidates)
+                if has_unreadable_pkg:
+                    self._conn.rollback()
+                    return False, None
+                active_pkg_build = self._has_active_daily_package_run_unlocked()
+                still_pending: list[str] = []
+                first_unlinked: str | None = None
+                for candidate in candidates:
+                    if (
+                        self._media_file_path_referenced_unlocked(candidate)
+                        or candidate in pkg_protected
+                        or (is_external_protected is not None and is_external_protected(candidate))
+                    ):
+                        continue
+                    if active_pkg_build:
+                        still_pending.append(candidate)
+                        continue
+                    if _unlink_file_confirmed(candidate):
+                        if first_unlinked is None:
+                            first_unlinked = candidate
+                    else:
+                        still_pending.append(candidate)
+
+                if still_pending and len(still_pending) == len(candidates):
+                    self._conn.rollback()
+                    return False, None
+
+                next_pending_val = _encode_pending_paths(still_pending)
+                if next_pending_val is None and status == "canceled" and error_code == "account_deleted":
                     self._conn.execute(
                         """
                         DELETE FROM media_download_jobs
@@ -2782,13 +3515,13 @@ class ArchiveStore:
                     self._conn.execute(
                         """
                         UPDATE media_download_jobs
-                        SET pending_file_path = NULL
+                        SET pending_file_path = ?
                         WHERE job_id = ? AND claim_token = ?
                         """,
-                        (job_id, int(expected_claim_token)),
+                        (next_pending_val, job_id, int(expected_claim_token)),
                     )
                 self._conn.commit()
-                return True, (None if referenced else candidate)
+                return (next_pending_val is None), first_unlinked
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.rollback()
@@ -3054,6 +3787,7 @@ class ArchiveStore:
         deleted_accounts_only: bool = False,
         stop_event: threading.Event | None = None,
         expected_generation: int | None = None,
+        is_external_protected: Callable[[str], bool] | None = None,
     ) -> bool:
         """Clean up DB-tracked pending/superseded media paths; returns True when retryable items remain."""
         if stop_event is not None and stop_event.is_set():
@@ -3091,6 +3825,7 @@ class ArchiveStore:
                 require_downloading=False,
                 stale_seconds=stale_seconds,
                 expected_generation=item_expected_generation,
+                is_external_protected=is_external_protected,
             )
             if not cleared:
                 has_remaining = True
@@ -3277,15 +4012,16 @@ class ArchiveStore:
         )
         return has_remaining_fs or has_remaining_pending
 
-    def _clear_pending_path_value_unlocked(self, pending_path: str | None) -> str | None:
-        """Return NULL if pending_path is absent, referenced, or confirmed unlinked; else preserve it for retry."""
+    def _filter_unreferenced_pending_paths_unlocked(self, pending_path: str | None) -> str | None:
+        """Filter pending_path(s) down to those not currently referenced in media_files without unlinking pre-commit."""
         if not pending_path:
             return None
-        if self._media_file_path_referenced_unlocked(pending_path):
-            return None
-        if _unlink_file_confirmed(pending_path):
-            return None
-        return pending_path
+        unreferenced = [
+            candidate
+            for candidate in _parse_pending_paths(pending_path)
+            if not self._media_file_path_referenced_unlocked(candidate)
+        ]
+        return _encode_pending_paths(unreferenced)
 
     def complete_media_download_job(
         self,
@@ -3294,6 +4030,7 @@ class ArchiveStore:
         expected_claim_token: int,
         expected_generation: int | None = None,
     ) -> bool:
+        remaining_pending: str | None = None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -3316,7 +4053,7 @@ class ArchiveStore:
                 ):
                     self._conn.rollback()
                     return False
-                remaining_pending = self._clear_pending_path_value_unlocked(row["pending_file_path"])
+                remaining_pending = self._filter_unreferenced_pending_paths_unlocked(row["pending_file_path"])
                 cur = self._conn.execute(
                     """
                     UPDATE media_download_jobs
@@ -3332,15 +4069,22 @@ class ArchiveStore:
                     """,
                     (remaining_pending, now, now, job_id, int(expected_claim_token)),
                 )
-                if cur.rowcount > 0:
-                    self._conn.commit()
-                    return True
-                self._conn.rollback()
-                return False
+                if cur.rowcount <= 0:
+                    self._conn.rollback()
+                    return False
+                self._conn.commit()
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
+        if remaining_pending is not None:
+            self.cleanup_media_download_pending_path(
+                job_id,
+                expected_claim_token=expected_claim_token,
+                require_downloading=False,
+                expected_generation=expected_generation,
+            )
+        return True
 
     def complete_media_download_with_file(
         self,
@@ -3394,8 +4138,9 @@ class ArchiveStore:
                     """,
                     (source, account_id, chat_id, message_id),
                 ).fetchone()
+                early_outcome: str | None = None
                 if msg_row is None or msg_row["deleted_at"] is not None:
-                    remaining_pending = self._clear_pending_path_value_unlocked(job_pending_path)
+                    superseded_file_path = self._filter_unreferenced_pending_paths_unlocked(job_pending_path)
                     self._conn.execute(
                         """
                         UPDATE media_download_jobs
@@ -3409,17 +4154,16 @@ class ArchiveStore:
                             completed_at = ?
                         WHERE job_id = ? AND claim_token = ?
                         """,
-                        (remaining_pending, now, now, job_id, int(expected_claim_token)),
+                        (superseded_file_path, now, now, job_id, int(expected_claim_token)),
                     )
                     self._conn.commit()
-                    return "canceled", None
-
-                if (
+                    early_outcome = "canceled"
+                elif (
                     target_edited_at is not None
                     and msg_row["edited_at"] is not None
                     and str(msg_row["edited_at"]) > str(target_edited_at)
                 ):
-                    remaining_pending = self._clear_pending_path_value_unlocked(job_pending_path)
+                    superseded_file_path = self._filter_unreferenced_pending_paths_unlocked(job_pending_path)
                     self._conn.execute(
                         """
                         UPDATE media_download_jobs
@@ -3433,51 +4177,111 @@ class ArchiveStore:
                             completed_at = ?
                         WHERE job_id = ? AND claim_token = ?
                         """,
-                        (remaining_pending, now, now, job_id, int(expected_claim_token)),
+                        (superseded_file_path, now, now, job_id, int(expected_claim_token)),
                     )
                     self._conn.commit()
-                    return "stale_claim", None
+                    early_outcome = "stale_claim"
+                else:
+                    effective_topic_id = int(msg_row["topic_id"] or topic_id or 0)
+                    effective_policy, _policy_source = self._resolve_effective_backup_policy_unlocked(
+                        source,
+                        account_id,
+                        chat_id,
+                        topic_id=effective_topic_id,
+                    )
+                    allowed = bool(effective_policy.get("enabled")) and bool(
+                        effective_policy.get("download_stickers" if is_sticker_like else "download_media")
+                    )
+                    if not allowed:
+                        superseded_file_path = self._filter_unreferenced_pending_paths_unlocked(job_pending_path)
+                        self._conn.execute(
+                            """
+                            UPDATE media_download_jobs
+                            SET status = 'canceled',
+                                replace_existing = 0,
+                                pending_file_path = ?,
+                                next_attempt_at = NULL,
+                                last_error = 'policy_disabled',
+                                error_code = 'policy_disabled',
+                                updated_at = ?,
+                                completed_at = ?
+                            WHERE job_id = ? AND claim_token = ?
+                            """,
+                            (superseded_file_path, now, now, job_id, int(expected_claim_token)),
+                        )
+                        self._conn.commit()
+                        early_outcome = "canceled"
 
-                effective_topic_id = int(msg_row["topic_id"] or topic_id or 0)
-                effective_policy, _policy_source = self._resolve_effective_backup_policy_unlocked(
-                    source,
-                    account_id,
-                    chat_id,
-                    topic_id=effective_topic_id,
-                )
-                allowed = bool(effective_policy.get("enabled")) and bool(
-                    effective_policy.get("download_stickers" if is_sticker_like else "download_media")
-                )
-                if not allowed:
-                    remaining_pending = self._clear_pending_path_value_unlocked(job_pending_path)
-                    self._conn.execute(
+                if early_outcome is not None:
+                    pass
+                else:
+                    existing_files = self._conn.execute(
                         """
-                        UPDATE media_download_jobs
-                        SET status = 'canceled',
-                            replace_existing = 0,
-                            pending_file_path = ?,
-                            next_attempt_at = NULL,
-                            last_error = 'policy_disabled',
-                            error_code = 'policy_disabled',
-                            updated_at = ?,
-                            completed_at = ?
-                        WHERE job_id = ? AND claim_token = ?
+                        SELECT file_path FROM media_files
+                        WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+                        ORDER BY file_index ASC
                         """,
-                        (remaining_pending, now, now, job_id, int(expected_claim_token)),
-                    )
-                    self._conn.commit()
-                    return "canceled", None
+                        (source, account_id, chat_id, message_id),
+                    ).fetchall()
+                    if existing_files and not replace_existing:
+                        superseded_file_path = self._filter_unreferenced_pending_paths_unlocked(job_pending_path)
+                        self._conn.execute(
+                            """
+                            UPDATE media_download_jobs
+                            SET status = 'completed',
+                                replace_existing = 0,
+                                pending_file_path = ?,
+                                next_attempt_at = NULL,
+                                last_error = NULL,
+                                error_code = NULL,
+                                updated_at = ?,
+                                completed_at = ?
+                            WHERE job_id = ? AND claim_token = ?
+                            """,
+                            (superseded_file_path, now, now, job_id, int(expected_claim_token)),
+                        )
+                        self._conn.commit()
+                        early_outcome = "already_exists"
+                    else:
+                        old_paths = [str(r["file_path"]) for r in existing_files if r["file_path"]]
 
-                existing_file = self._conn.execute(
-                    """
-                    SELECT file_path FROM media_files
-                    WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
-                    LIMIT 1
-                    """,
-                    (source, account_id, chat_id, message_id),
-                ).fetchone()
-                if existing_file is not None and not replace_existing:
-                    remaining_pending = self._clear_pending_path_value_unlocked(job_pending_path)
+                        published = prepare_media()
+                        if replace_existing and existing_files:
+                            self._conn.execute(
+                                """
+                                DELETE FROM media_files
+                                WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+                                """,
+                                (source, account_id, chat_id, message_id),
+                            )
+                        self._upsert_media_file_row_unlocked(published)
+                        media_event_seq = self._allocate_event_seq_unlocked()
+                        self._conn.execute(
+                            """
+                            UPDATE messages
+                            SET event_seq = ?,
+                                last_event_type = 'media_ready',
+                                last_event_at = CASE WHEN ingested_at = ? THEN NULL ELSE ? END
+                            WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+                            """,
+                            (
+                                media_event_seq,
+                                now,
+                                now,
+                                published.source,
+                                published.account_id,
+                                published.chat_id,
+                                published.message_id,
+                            ),
+                        )
+                        retired_paths = [
+                            p
+                            for p in dict.fromkeys([*_parse_pending_paths(job_pending_path), *old_paths])
+                            if p != published.file_path and not self._media_file_path_referenced_unlocked(p)
+                        ]
+                        if retired_paths:
+                            superseded_file_path = _encode_pending_paths(retired_paths)
+                if early_outcome is None:
                     self._conn.execute(
                         """
                         UPDATE media_download_jobs
@@ -3491,51 +4295,9 @@ class ArchiveStore:
                             completed_at = ?
                         WHERE job_id = ? AND claim_token = ?
                         """,
-                        (remaining_pending, now, now, job_id, int(expected_claim_token)),
+                        (superseded_file_path, now, now, job_id, int(expected_claim_token)),
                     )
                     self._conn.commit()
-                    return "already_exists", None
-                old_path = str(existing_file["file_path"]) if existing_file is not None else None
-
-                published = prepare_media()
-                self._upsert_media_file_row_unlocked(published)
-                self._insert_event(
-                    source=published.source,
-                    account_id=published.account_id,
-                    event_type="media_ready",
-                    chat_id=published.chat_id,
-                    message_id=published.message_id,
-                    event_at=now,
-                    payload={
-                        "job_id": job_id,
-                        "file_path": published.file_path,
-                        "media_kind": published.media_kind,
-                        "file_size": published.file_size,
-                        "downloaded_at": published.downloaded_at or now,
-                    },
-                )
-                if (
-                    old_path is not None
-                    and old_path != published.file_path
-                    and not self._media_file_path_referenced_unlocked(old_path)
-                ):
-                    superseded_file_path = old_path
-                self._conn.execute(
-                    """
-                    UPDATE media_download_jobs
-                    SET status = 'completed',
-                        replace_existing = 0,
-                        pending_file_path = ?,
-                        next_attempt_at = NULL,
-                        last_error = NULL,
-                        error_code = NULL,
-                        updated_at = ?,
-                        completed_at = ?
-                    WHERE job_id = ? AND claim_token = ?
-                    """,
-                    (superseded_file_path, now, now, job_id, int(expected_claim_token)),
-                )
-                self._conn.commit()
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.rollback()
@@ -3552,6 +4314,8 @@ class ArchiveStore:
                 require_downloading=False,
                 expected_generation=expected_generation,
             )
+        if early_outcome is not None:
+            return early_outcome, None
         return "completed", published
 
     def retry_media_download_job(
@@ -3565,6 +4329,8 @@ class ArchiveStore:
         preserve_attempt_budget: bool = False,
         expected_generation: int | None = None,
     ) -> str | None:
+        remaining_pending: str | None = None
+        outcome: str | None = None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -3587,7 +4353,7 @@ class ArchiveStore:
                 ):
                     self._conn.rollback()
                     return None
-                remaining_pending = self._clear_pending_path_value_unlocked(row["pending_file_path"])
+                remaining_pending = self._filter_unreferenced_pending_paths_unlocked(row["pending_file_path"])
                 attempts = int(row["attempts"])
                 max_attempts = int(row["max_attempts"])
                 new_attempts = max(0, attempts - 1) if preserve_attempt_budget else attempts
@@ -3608,27 +4374,36 @@ class ArchiveStore:
                         (new_attempts, remaining_pending, error, error_code, now, now, job_id, int(expected_claim_token)),
                     )
                     self._conn.commit()
-                    return "failed"
-                self._conn.execute(
-                    """
-                    UPDATE media_download_jobs
-                    SET status = 'retry',
-                        attempts = ?,
-                        pending_file_path = ?,
-                        next_attempt_at = ?,
-                        last_error = ?,
-                        error_code = ?,
-                        updated_at = ?
-                    WHERE job_id = ? AND claim_token = ?
-                    """,
-                    (new_attempts, remaining_pending, next_attempt_at, error, error_code, now, job_id, int(expected_claim_token)),
-                )
-                self._conn.commit()
-                return "retry"
+                    outcome = "failed"
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE media_download_jobs
+                        SET status = 'retry',
+                            attempts = ?,
+                            pending_file_path = ?,
+                            next_attempt_at = ?,
+                            last_error = ?,
+                            error_code = ?,
+                            updated_at = ?
+                        WHERE job_id = ? AND claim_token = ?
+                        """,
+                        (new_attempts, remaining_pending, next_attempt_at, error, error_code, now, job_id, int(expected_claim_token)),
+                    )
+                    self._conn.commit()
+                    outcome = "retry"
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
+        if remaining_pending is not None:
+            self.cleanup_media_download_pending_path(
+                job_id,
+                expected_claim_token=expected_claim_token,
+                require_downloading=False,
+                expected_generation=expected_generation,
+            )
+        return outcome
 
     def release_media_download_job(
         self,
@@ -3639,6 +4414,7 @@ class ArchiveStore:
         expected_generation: int | None = None,
     ) -> bool:
         """Release a claimed media download on graceful shutdown without spending attempt budget or reusing claim_token."""
+        remaining_pending: str | None = None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -3661,7 +4437,7 @@ class ArchiveStore:
                 ):
                     self._conn.rollback()
                     return False
-                remaining_pending = self._clear_pending_path_value_unlocked(row["pending_file_path"])
+                remaining_pending = self._filter_unreferenced_pending_paths_unlocked(row["pending_file_path"])
                 cur = self._conn.execute(
                     """
                     UPDATE media_download_jobs
@@ -3676,15 +4452,22 @@ class ArchiveStore:
                     """,
                     (remaining_pending, now, error, now, job_id, int(expected_claim_token)),
                 )
-                if cur.rowcount > 0:
-                    self._conn.commit()
-                    return True
-                self._conn.rollback()
-                return False
+                if cur.rowcount <= 0:
+                    self._conn.rollback()
+                    return False
+                self._conn.commit()
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
+        if remaining_pending is not None:
+            self.cleanup_media_download_pending_path(
+                job_id,
+                expected_claim_token=expected_claim_token,
+                require_downloading=False,
+                expected_generation=expected_generation,
+            )
+        return True
 
     def fail_media_download_job(
         self,
@@ -3695,6 +4478,7 @@ class ArchiveStore:
         expected_claim_token: int,
         expected_generation: int | None = None,
     ) -> bool:
+        remaining_pending: str | None = None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -3717,7 +4501,7 @@ class ArchiveStore:
                 ):
                     self._conn.rollback()
                     return False
-                remaining_pending = self._clear_pending_path_value_unlocked(row["pending_file_path"])
+                remaining_pending = self._filter_unreferenced_pending_paths_unlocked(row["pending_file_path"])
                 cur = self._conn.execute(
                     """
                     UPDATE media_download_jobs
@@ -3732,15 +4516,22 @@ class ArchiveStore:
                     """,
                     (remaining_pending, error, error_code, now, now, job_id, int(expected_claim_token)),
                 )
-                if cur.rowcount > 0:
-                    self._conn.commit()
-                    return True
-                self._conn.rollback()
-                return False
+                if cur.rowcount <= 0:
+                    self._conn.rollback()
+                    return False
+                self._conn.commit()
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
+        if remaining_pending is not None:
+            self.cleanup_media_download_pending_path(
+                job_id,
+                expected_claim_token=expected_claim_token,
+                require_downloading=False,
+                expected_generation=expected_generation,
+            )
+        return True
 
     def cancel_media_download_job(
         self,
@@ -3749,14 +4540,16 @@ class ArchiveStore:
         reason: str,
         expected_claim_token: int,
         expected_generation: int | None = None,
+        supersede_existing_media: bool = False,
     ) -> bool:
+        need_post_commit_cleanup = False
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 now = utc_now_iso()
                 row = self._conn.execute(
                     """
-                    SELECT source, account_id, pending_file_path
+                    SELECT source, account_id, chat_id, message_id, replace_existing, target_edited_at, pending_file_path
                     FROM media_download_jobs
                     WHERE job_id = ? AND status = 'downloading' AND claim_token = ?
                     """,
@@ -3772,7 +4565,59 @@ class ArchiveStore:
                 ):
                     self._conn.rollback()
                     return False
-                remaining_pending = self._clear_pending_path_value_unlocked(row["pending_file_path"])
+                msg_row = self._conn.execute(
+                    """
+                    SELECT edited_at, deleted_at
+                    FROM messages
+                    WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+                    """,
+                    (str(row["source"]), str(row["account_id"]), int(row["chat_id"]), int(row["message_id"])),
+                ).fetchone()
+                can_supersede = (
+                    supersede_existing_media
+                    and bool(row["replace_existing"])
+                    and msg_row is not None
+                    and msg_row["deleted_at"] is None
+                    and (
+                        row["target_edited_at"] is None
+                        or (
+                            msg_row["edited_at"] is not None
+                            and str(msg_row["edited_at"]) <= str(row["target_edited_at"])
+                        )
+                    )
+                )
+                if can_supersede:
+                    remaining_pending, deleted_media_count = self._supersede_message_media_files_unlocked(
+                        source=str(row["source"]),
+                        account_id=str(row["account_id"]),
+                        chat_id=int(row["chat_id"]),
+                        message_id=int(row["message_id"]),
+                        existing_pending_path=row["pending_file_path"],
+                    )
+                    if deleted_media_count > 0:
+                        cancel_seq = self._allocate_event_seq_unlocked()
+                        self._conn.execute(
+                            """
+                            UPDATE messages
+                            SET event_seq = ?,
+                                last_event_type = 'edit',
+                                last_event_at = CASE WHEN ingested_at = ? THEN NULL ELSE ? END
+                            WHERE source = ? AND account_id = ? AND chat_id = ? AND message_id = ?
+                            """,
+                            (
+                                cancel_seq,
+                                now,
+                                now,
+                                str(row["source"]),
+                                str(row["account_id"]),
+                                int(row["chat_id"]),
+                                int(row["message_id"]),
+                            ),
+                        )
+                    need_post_commit_cleanup = remaining_pending is not None
+                else:
+                    remaining_pending = self._filter_unreferenced_pending_paths_unlocked(row["pending_file_path"])
+                    need_post_commit_cleanup = remaining_pending is not None
                 cur = self._conn.execute(
                     """
                     UPDATE media_download_jobs
@@ -3788,15 +4633,22 @@ class ArchiveStore:
                     """,
                     (remaining_pending, reason, reason, now, now, job_id, int(expected_claim_token)),
                 )
-                if cur.rowcount > 0:
-                    self._conn.commit()
-                    return True
-                self._conn.rollback()
-                return False
+                if cur.rowcount <= 0:
+                    self._conn.rollback()
+                    return False
+                self._conn.commit()
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.rollback()
                 raise
+        if need_post_commit_cleanup:
+            self.cleanup_media_download_pending_path(
+                job_id,
+                expected_claim_token=expected_claim_token,
+                require_downloading=False,
+                expected_generation=expected_generation,
+            )
+        return True
 
     def get_media_download_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -4032,7 +4884,7 @@ class ArchiveStore:
               m.sender_username, m.sent_at, m.edited_at, m.ingested_at, m.deleted_at,
               m.text, m.has_media, m.media_kind, m.grouped_id, m.reply_to_message_id,
               m.forward_from_id, m.forward_from_name, m.permalink, m.reactions_json,
-              m.raw_json, m.version,
+              m.version,
               COALESCE(c.title, o.title) AS chat_title,
               o.title AS origin_title
             FROM messages m
@@ -4053,7 +4905,7 @@ class ArchiveStore:
         params.append(max(0, int(offset)))
         with self._lock:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
-        return [_row_to_dict(row, json_fields={"reactions_json", "raw_json"}, bool_fields={"has_media"}) for row in rows]
+        return [_row_to_dict(row, json_fields={"reactions_json"}, bool_fields={"has_media"}) for row in rows]
 
     def get_daily_package_schedule(self) -> dict[str, Any]:
         with self._lock:
@@ -4188,6 +5040,10 @@ class ArchiveStore:
               progress_label = excluded.progress_label,
               progress_json = excluded.progress_json,
               error = excluded.error,
+              started_at = CASE
+                WHEN excluded.status = 'running' THEN excluded.started_at
+                ELSE daily_package_runs.started_at
+              END,
               finished_at = excluded.finished_at
             """,
             (
@@ -4451,13 +5307,33 @@ class ArchiveStore:
             items.append(data)
         return items
 
-    def insert_daily_summary_job(self, job: DailySummaryJobRecord) -> dict[str, Any]:
+    def insert_daily_summary_job(
+        self,
+        job: DailySummaryJobRecord,
+        *,
+        require_completed_package_files: bool = False,
+    ) -> dict[str, Any]:
         now = job.updated_at or utc_now_iso()
         started_at = job.started_at or now
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO daily_summary_jobs(
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if require_completed_package_files and job.package_run_id:
+                    pkg_row = self._conn.execute(
+                        "SELECT status, package_json_path FROM daily_package_runs WHERE run_id = ?",
+                        (job.package_run_id,),
+                    ).fetchone()
+                    if pkg_row is not None and str(pkg_row["status"]) == "completed":
+                        pkg_json_path = pkg_row["package_json_path"]
+                        if not pkg_json_path or not Path(str(pkg_json_path)).is_file():
+                            self._conn.rollback()
+                            raise ValueError(
+                                f"Daily package intermediate files have expired for run {job.package_run_id}; "
+                                "enqueue by date and scope to build a fresh package"
+                            )
+                self._conn.execute(
+                    """
+                    INSERT INTO daily_summary_jobs(
                   job_id, status, date, timezone, scope_json, package_run_id,
                   summary_run_id, provider, progress_total, progress_current,
                   progress_label, progress_json, request_json, dedupe_key, worker_id,
@@ -4493,8 +5369,12 @@ class ArchiveStore:
                     job.finished_at,
                     now,
                 ),
-            )
-            self._conn.commit()
+                )
+                self._conn.commit()
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
         item = self.get_daily_summary_job(job.job_id)
         if item is None:
             raise ValueError("daily summary job was not persisted")
@@ -6058,7 +6938,15 @@ class ArchiveStore:
 
     def state(self) -> dict[str, Any]:
         with self._lock:
-            row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS seq FROM events").fetchone()
+            meta_seq_raw = self.get_meta(LAST_EVENT_SEQ_META)
+            try:
+                meta_seq = max(0, int(meta_seq_raw)) if meta_seq_raw is not None else 0
+            except (TypeError, ValueError):
+                meta_seq = 0
+            max_msg_row = self._conn.execute(
+                "SELECT COALESCE(MAX(event_seq), 0) AS seq FROM messages WHERE event_seq > 0"
+            ).fetchone()
+            last_event_seq = max(meta_seq, int(max_msg_row["seq"] if max_msg_row else 0))
             message_count = self._conn.execute("SELECT COUNT(*) AS count FROM messages").fetchone()
             operation_error_count = self._conn.execute(
                 "SELECT COUNT(*) AS count FROM operation_events WHERE status IN ('failed', 'partial', 'rate_limited')"
@@ -6074,7 +6962,7 @@ class ArchiveStore:
             return {
                 "database_id": self.get_meta("database_id"),
                 "schema_version": int(self.get_meta("schema_version") or 0),
-                "last_event_seq": row["seq"],
+                "last_event_seq": last_event_seq,
                 "message_count": message_count["count"],
                 "operation_error_count": operation_error_count["count"],
                 "media_download_pending": int((media_counts["pending_count"] or 0) if media_counts else 0),
@@ -6104,6 +6992,22 @@ class ArchiveStore:
             "raw_json_bytes": int(row["raw_json_bytes"] if row else 0),
         }
 
+    @contextmanager
+    def _without_secure_delete_unlocked(self):
+        orig = int(self._conn.execute("PRAGMA secure_delete").fetchone()[0])
+        token = {0: "OFF", 1: "ON", 2: "FAST"}.get(orig, "ON")
+        changed = False
+        if orig != 0 and not self._conn.in_transaction:
+            self._conn.execute("PRAGMA secure_delete = OFF")
+            changed = True
+        try:
+            yield
+        finally:
+            if changed:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                self._conn.execute(f"PRAGMA secure_delete = {token}")
+
     def clear_message_raw_json_before(
         self,
         cutoff_sent_at: str,
@@ -6117,43 +7021,717 @@ class ArchiveStore:
         last_rowid = 0
         while True:
             with self._lock:
-                rows = self._conn.execute(
-                    """
-                    SELECT rowid
-                    FROM messages
-                    WHERE rowid > ?
-                      AND raw_json IS NOT NULL
-                      AND sent_at < ?
-                    ORDER BY rowid
-                    LIMIT ?
-                    """,
-                    (last_rowid, cutoff_sent_at, batch_size),
-                ).fetchall()
-                if not rows:
-                    break
-                first_rowid = int(rows[0]["rowid"])
-                last_rowid = int(rows[-1]["rowid"])
-                cur = self._conn.execute(
-                    """
-                    UPDATE messages
-                    SET raw_json = NULL
-                    WHERE rowid BETWEEN ? AND ?
-                      AND raw_json IS NOT NULL
-                      AND sent_at < ?
-                    """,
-                    (first_rowid, last_rowid, cutoff_sent_at),
-                )
-                self._conn.commit()
-                removed_count += max(cur.rowcount, 0)
+                with self._without_secure_delete_unlocked():
+                    rows = self._conn.execute(
+                        """
+                        SELECT rowid
+                        FROM messages
+                        WHERE rowid > ?
+                          AND raw_json IS NOT NULL
+                          AND sent_at < ?
+                        ORDER BY rowid
+                        LIMIT ?
+                        """,
+                        (last_rowid, cutoff_sent_at, batch_size),
+                    ).fetchall()
+                    if not rows:
+                        break
+                    first_rowid = int(rows[0]["rowid"])
+                    last_rowid = int(rows[-1]["rowid"])
+                    cur = self._conn.execute(
+                        """
+                        UPDATE messages
+                        SET raw_json = NULL
+                        WHERE rowid BETWEEN ? AND ?
+                          AND raw_json IS NOT NULL
+                          AND sent_at < ?
+                        """,
+                        (first_rowid, last_rowid, cutoff_sent_at),
+                    )
+                    self._conn.commit()
+                    removed_count += max(cur.rowcount, 0)
         return {
             "message_count": int(removed_count),
             "raw_json_bytes": before["raw_json_bytes"],
         }
 
+    def _non_imported_plain_text_sql_filter_unlocked(self) -> str:
+        parts = ["raw_json IS NOT NULL", "has_media = 0", "source = 'telegram'"]
+        if self._has_column("messages", "is_imported"):
+            parts.append("is_imported = 0")
+        if self._has_column("messages", "last_event_type"):
+            parts.append("last_event_type != 'import'")
+        if self._has_table("events"):
+            parts.append(
+                "NOT EXISTS (SELECT 1 FROM events e WHERE e.source = messages.source "
+                "AND e.account_id = messages.account_id AND e.chat_id = messages.chat_id "
+                "AND e.message_id = messages.message_id AND e.event_type = 'import')"
+            )
+        return " AND ".join(parts)
+
+    def plain_text_message_raw_json_stats(
+        self,
+        *,
+        exclude_before_sent_at: str | None = None,
+    ) -> dict[str, int]:
+        with self._lock:
+            where_filter = self._non_imported_plain_text_sql_filter_unlocked()
+            params: list[Any] = []
+            if exclude_before_sent_at is not None:
+                where_filter = f"({where_filter}) AND NOT (sent_at < ?)"
+                params.append(exclude_before_sent_at)
+            row = self._conn.execute(
+                f"""
+                SELECT
+                  COUNT(*) AS message_count,
+                  COALESCE(SUM(LENGTH(CAST(raw_json AS BLOB))), 0) AS raw_json_bytes
+                FROM messages
+                WHERE {where_filter}
+                """,
+                tuple(params),
+            ).fetchone()
+        return {
+            "message_count": int(row["message_count"] if row else 0),
+            "raw_json_bytes": int(row["raw_json_bytes"] if row else 0),
+        }
+
+    def user_raw_json_count(self) -> int:
+        with self._lock:
+            if not self._has_table("users") or not self._has_column("users", "raw_json"):
+                return 0
+            row = self._conn.execute("SELECT COUNT(*) FROM users WHERE raw_json IS NOT NULL").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def ok_operation_events_count_before(self, cutoff_occurred_at: str) -> int:
+        with self._lock:
+            if not self._has_table("operation_events"):
+                return 0
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM operation_events WHERE status = 'ok' AND occurred_at < ?",
+                (cutoff_occurred_at,),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def clear_plain_text_message_raw_json(self, *, batch_size: int = 10_000) -> dict[str, int]:
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        before = self.plain_text_message_raw_json_stats()
+        raw_bytes = int(before["raw_json_bytes"])
+        removed_count = 0
+        last_rowid = 0
+        while True:
+            with self._lock:
+                where_filter = self._non_imported_plain_text_sql_filter_unlocked()
+                with self._without_secure_delete_unlocked():
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT rowid
+                        FROM messages
+                        WHERE rowid > ?
+                          AND {where_filter}
+                        ORDER BY rowid
+                        LIMIT ?
+                        """,
+                        (last_rowid, batch_size),
+                    ).fetchall()
+                    if not rows:
+                        break
+                    first_rowid = int(rows[0]["rowid"])
+                    last_rowid = int(rows[-1]["rowid"])
+                    cur = self._conn.execute(
+                        f"""
+                        UPDATE messages
+                        SET raw_json = NULL
+                        WHERE rowid BETWEEN ? AND ?
+                          AND {where_filter}
+                        """,
+                        (first_rowid, last_rowid),
+                    )
+                    self._conn.commit()
+                    removed_count += max(cur.rowcount, 0)
+        return {
+            "message_count": int(removed_count),
+            "raw_json_bytes": raw_bytes,
+        }
+
+    def clear_user_raw_json(self, *, batch_size: int = 10_000) -> int:
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        cleared = 0
+        last_rowid = 0
+        while True:
+            with self._lock:
+                with self._without_secure_delete_unlocked():
+                    rows = self._conn.execute(
+                        "SELECT rowid FROM users WHERE rowid > ? AND raw_json IS NOT NULL ORDER BY rowid ASC LIMIT ?",
+                        (last_rowid, batch_size),
+                    ).fetchall()
+                    if not rows:
+                        break
+                    first_rowid = int(rows[0]["rowid"])
+                    last_rowid = int(rows[-1]["rowid"])
+                    cur = self._conn.execute(
+                        "UPDATE users SET raw_json = NULL WHERE rowid BETWEEN ? AND ? AND raw_json IS NOT NULL",
+                        (first_rowid, last_rowid),
+                    )
+                    self._conn.commit()
+                    cleared += max(cur.rowcount, 0)
+        return cleared
+
+    def prune_ok_operation_events_before(
+        self,
+        cutoff_occurred_at: str,
+        *,
+        batch_size: int = 10_000,
+        checkpoint_every_batches: int = 4,
+    ) -> int:
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        deleted_total = 0
+        batches = 0
+        last_rowid = 0
+        while True:
+            with self._lock:
+                with self._without_secure_delete_unlocked():
+                    rows = self._conn.execute(
+                        """
+                        SELECT rowid
+                        FROM operation_events
+                        WHERE rowid > ?
+                          AND status = 'ok'
+                          AND occurred_at < ?
+                        ORDER BY rowid ASC
+                        LIMIT ?
+                        """,
+                        (last_rowid, cutoff_occurred_at, batch_size),
+                    ).fetchall()
+                    if not rows:
+                        break
+                    first_rowid = int(rows[0][0])
+                    last_rowid = int(rows[-1][0])
+                    cur = self._conn.execute(
+                        """
+                        DELETE FROM operation_events
+                        WHERE rowid BETWEEN ? AND ?
+                          AND status = 'ok'
+                          AND occurred_at < ?
+                        """,
+                        (first_rowid, last_rowid, cutoff_occurred_at),
+                    )
+                    self._conn.commit()
+                    deleted_total += max(cur.rowcount, 0)
+                    batches += 1
+                    if not self._is_memory and checkpoint_every_batches > 0 and batches % checkpoint_every_batches == 0:
+                        self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        return deleted_total
+
+    def iter_active_media_file_paths(self, *, batch_size: int = 5_000) -> Iterable[str]:
+        last_rowid = 0
+        while True:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT rowid, file_path FROM media_files WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+                    (last_rowid, batch_size),
+                ).fetchall()
+            if not rows:
+                break
+            last_rowid = int(rows[-1]["rowid"])
+            for row in rows:
+                if row["file_path"]:
+                    yield str(row["file_path"])
+
+    def iter_pending_media_file_paths(self, *, batch_size: int = 5_000) -> Iterable[str]:
+        last_rowid = 0
+        while True:
+            with self._lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT rowid, pending_file_path
+                    FROM media_download_jobs
+                    WHERE rowid > ? AND pending_file_path IS NOT NULL
+                    ORDER BY rowid ASC
+                    LIMIT ?
+                    """,
+                    (last_rowid, batch_size),
+                ).fetchall()
+            if not rows:
+                break
+            last_rowid = int(rows[-1]["rowid"])
+            for row in rows:
+                if row["pending_file_path"]:
+                    yield str(row["pending_file_path"])
+
+    def list_retained_package_json_paths(self) -> list[str]:
+        with self._lock:
+            if not self._has_table("daily_package_runs"):
+                return []
+            rows = self._conn.execute(
+                "SELECT DISTINCT package_json_path FROM daily_package_runs WHERE package_json_path IS NOT NULL"
+            ).fetchall()
+        return [str(r[0]) for r in rows if r[0]]
+
+    def all_referenced_media_paths(self) -> tuple[set[str], set[str]]:
+        active = set(self.iter_active_media_file_paths())
+        pending: set[str] = set()
+        for raw in self.iter_pending_media_file_paths():
+            pending.update(_parse_pending_paths(raw))
+        return active, pending
+
+    def _has_active_daily_package_run_unlocked(self, *, max_age_seconds: float = 21600.0) -> bool:
+        now_dt = datetime.now(dt_timezone.utc)
+        now_iso = now_dt.isoformat()
+        cutoff = (now_dt - timedelta(seconds=max(60.0, float(max_age_seconds)))).isoformat()
+        has_pkg_table = self._has_table("daily_package_runs")
+        if has_pkg_table:
+            row = self._conn.execute(
+                """
+                SELECT 1
+                FROM daily_package_runs
+                WHERE status = 'running'
+                  AND finished_at IS NULL
+                  AND COALESCE(started_at, '') >= ?
+                LIMIT 1
+                """,
+                (cutoff,),
+            ).fetchone()
+            if row is not None:
+                return True
+        if self._has_table("daily_summary_jobs"):
+            pkg_not_completed_clause = (
+                """
+                  AND (
+                    package_run_id IS NULL
+                    OR NOT EXISTS (
+                      SELECT 1
+                      FROM daily_package_runs p
+                      WHERE p.run_id = daily_summary_jobs.package_run_id
+                        AND p.status = 'completed'
+                        AND p.finished_at IS NOT NULL
+                    )
+                  )
+                """
+                if has_pkg_table
+                else ""
+            )
+            jrow = self._conn.execute(
+                f"""
+                SELECT 1
+                FROM daily_summary_jobs
+                WHERE status = 'running'
+                  AND finished_at IS NULL
+                  AND (
+                    (lease_until IS NOT NULL AND lease_until >= ?)
+                    OR COALESCE(heartbeat_at, updated_at, started_at, '') >= ?
+                  )
+                  {pkg_not_completed_clause}
+                LIMIT 1
+                """,
+                (now_iso, cutoff),
+            ).fetchone()
+            if jrow is not None:
+                return True
+        return False
+
+    def has_active_daily_package_run(self, *, max_age_seconds: float = 21600.0) -> bool:
+        with self._lock:
+            return self._has_active_daily_package_run_unlocked(max_age_seconds=max_age_seconds)
+
+    def is_initialized_archive(self) -> bool:
+        with self._lock:
+            return self._has_table("messages") and self._has_table("media_files") and self._has_table("meta")
+
+    def total_message_count(self) -> int:
+        with self._lock:
+            if not self._has_table("messages"):
+                return 0
+            row = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def _is_media_path_tracked_unlocked(self, file_path: str) -> bool:
+        resolved_target = str(Path(file_path).expanduser().resolve())
+        if self._media_file_path_referenced_unlocked(file_path) or self._media_file_path_referenced_unlocked(resolved_target):
+            return True
+        exact_rows = self._conn.execute(
+            "SELECT pending_file_path FROM media_download_jobs WHERE pending_file_path IS NOT NULL"
+        ).fetchall()
+        for r in exact_rows:
+            for p in _parse_pending_paths(r[0]):
+                if p == file_path or str(Path(p).expanduser().resolve()) == resolved_target:
+                    return True
+        return False
+
+    def is_media_path_tracked(self, file_path: str) -> bool:
+        with self._lock:
+            if self._read_only:
+                self._conn.execute("BEGIN")
+            else:
+                self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                return self._is_media_path_tracked_unlocked(file_path)
+            finally:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+
+    def act_on_unreferenced_media_candidate(
+        self,
+        file_path: str,
+        *,
+        expected_dev: int,
+        expected_ino: int,
+        action: Callable[[Path], bool],
+        is_external_protected: Callable[[str], bool] | None = None,
+        extra_daily_roots: Iterable[Path] = (),
+    ) -> bool:
+        """Verify a media candidate is untracked and execute quarantine/delete inside one BEGIN IMMEDIATE transaction."""
+        candidate = Path(file_path)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._has_active_daily_package_run_unlocked():
+                    return False
+                if self._is_media_path_tracked_unlocked(file_path):
+                    return False
+                pkg_protected, has_unreadable_pkg = self._retained_daily_package_protected_paths_unlocked(
+                    [file_path],
+                    extra_daily_roots=extra_daily_roots,
+                )
+                if has_unreadable_pkg or bool(pkg_protected):
+                    return False
+                if is_external_protected is not None and is_external_protected(file_path):
+                    return False
+                try:
+                    cur_st = candidate.lstat()
+                except OSError:
+                    return False
+                if os.path.islink(candidate) or not os.path.isfile(candidate):
+                    return False
+                if (int(cur_st.st_dev), int(cur_st.st_ino)) != (int(expected_dev), int(expected_ino)):
+                    return False
+                return bool(action(candidate))
+            finally:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+
+    def list_all_daily_package_runs_for_cleanup(self) -> list[dict[str, Any]]:
+        with self._lock:
+            pkg_rows = self._conn.execute(
+                """
+                SELECT run_id, status, date, timezone, output_dir, package_json_path, package_md_path,
+                       important_origin_count, started_at, finished_at
+                FROM daily_package_runs
+                ORDER BY started_at ASC
+                """
+            ).fetchall()
+            sum_rows = self._conn.execute(
+                """
+                SELECT run_id, status, package_run_id, output_dir, summary_path, started_at, finished_at
+                FROM daily_summary_runs
+                WHERE package_run_id IS NOT NULL
+                """
+            ).fetchall()
+            job_rows = self._conn.execute(
+                """
+                SELECT job_id, status, date, package_run_id, summary_run_id, started_at, finished_at, updated_at
+                FROM daily_summary_jobs
+                """
+            ).fetchall()
+            active_outbox_rows = self._conn.execute(
+                """
+                SELECT DISTINCT summary_run_id, job_id
+                FROM delivery_outbox
+                WHERE status IN ('pending', 'retry', 'sending')
+                """
+            ).fetchall()
+        sums_by_pkg: dict[str, list[dict[str, Any]]] = {}
+        for row in sum_rows:
+            item = dict(row)
+            sums_by_pkg.setdefault(str(item["package_run_id"]), []).append(item)
+        jobs = [dict(row) for row in job_rows]
+        active_outbox_sum_ids = {str(row["summary_run_id"]) for row in active_outbox_rows if row["summary_run_id"]}
+        active_outbox_job_ids = {str(row["job_id"]) for row in active_outbox_rows if row["job_id"]}
+        results: list[dict[str, Any]] = []
+        for row in pkg_rows:
+            pkg = dict(row)
+            pkg_id = str(pkg["run_id"])
+            linked_sums = sums_by_pkg.get(pkg_id, [])
+            sum_ids = {str(s["run_id"]) for s in linked_sums}
+            linked_jobs = [
+                j
+                for j in jobs
+                if j.get("package_run_id") == pkg_id
+                or (j.get("summary_run_id") and str(j["summary_run_id"]) in sum_ids)
+                or (
+                    not j.get("package_run_id")
+                    and j.get("date") == pkg.get("date")
+                    and j.get("status") in {"queued", "running", "cancel_requested"}
+                )
+            ]
+            job_ids = {str(j["job_id"]) for j in linked_jobs}
+            has_active_outbox = bool(
+                (sum_ids & active_outbox_sum_ids) or (job_ids & active_outbox_job_ids)
+            )
+            pkg["summary_runs"] = linked_sums
+            pkg["jobs"] = linked_jobs
+            pkg["has_active_outbox"] = has_active_outbox
+            results.append(pkg)
+        return results
+
+    def finalize_daily_package_cleanup_for_run(
+        self,
+        package_run_id: str,
+        *,
+        cutoff_iso: str,
+        quarantine_move: Callable[[], None],
+        rollback_move: Callable[[], None],
+    ) -> bool:
+        """Atomically re-verify package inactivity in a write transaction, quarantine files, and clear DB paths."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            moved = False
+            try:
+                pkg = self._conn.execute(
+                    """
+                    SELECT run_id, status, date, output_dir, package_json_path, package_md_path,
+                           started_at, finished_at
+                    FROM daily_package_runs
+                    WHERE run_id = ?
+                    """,
+                    (package_run_id,),
+                ).fetchone()
+                if pkg is None or str(pkg["status"]) not in {"completed", "failed", "canceled"}:
+                    self._conn.rollback()
+                    return False
+                pkg_ts = str(pkg["finished_at"] or pkg["started_at"] or "")
+                if not pkg_ts or pkg_ts >= cutoff_iso:
+                    self._conn.rollback()
+                    return False
+                sum_rows = self._conn.execute(
+                    """
+                    SELECT run_id, status, started_at, finished_at
+                    FROM daily_summary_runs
+                    WHERE package_run_id = ?
+                    """,
+                    (package_run_id,),
+                ).fetchall()
+                sum_ids: list[str] = []
+                for srow in sum_rows:
+                    if str(srow["status"]) not in {"completed", "failed", "canceled"}:
+                        self._conn.rollback()
+                        return False
+                    sts = str(srow["finished_at"] or srow["started_at"] or "")
+                    if not sts or sts >= cutoff_iso:
+                        self._conn.rollback()
+                        return False
+                    sum_ids.append(str(srow["run_id"]))
+                active_job_clauses = ["package_run_id = ?", "(package_run_id IS NULL AND date = ?)"]
+                active_job_params: list[Any] = [package_run_id, pkg["date"]]
+                if sum_ids:
+                    placeholders = ",".join("?" for _ in sum_ids)
+                    active_job_clauses.append(f"summary_run_id IN ({placeholders})")
+                    active_job_params.extend(sum_ids)
+                active_job = self._conn.execute(
+                    f"""
+                    SELECT 1 FROM daily_summary_jobs
+                    WHERE status IN ('queued', 'running', 'cancel_requested')
+                      AND ({' OR '.join(active_job_clauses)})
+                    LIMIT 1
+                    """,
+                    tuple(active_job_params),
+                ).fetchone()
+                if active_job is not None:
+                    self._conn.rollback()
+                    return False
+                recent_job_clauses = ["package_run_id = ?"]
+                recent_job_params: list[Any] = [package_run_id]
+                if sum_ids:
+                    placeholders = ",".join("?" for _ in sum_ids)
+                    recent_job_clauses.append(f"summary_run_id IN ({placeholders})")
+                    recent_job_params.extend(sum_ids)
+                recent_job = self._conn.execute(
+                    f"""
+                    SELECT COALESCE(finished_at, updated_at, started_at) AS ts
+                    FROM daily_summary_jobs
+                    WHERE {' OR '.join(recent_job_clauses)}
+                    """,
+                    tuple(recent_job_params),
+                ).fetchall()
+                if any(not row["ts"] or str(row["ts"]) >= cutoff_iso for row in recent_job):
+                    self._conn.rollback()
+                    return False
+                job_id_rows = self._conn.execute(
+                    f"SELECT job_id FROM daily_summary_jobs WHERE {' OR '.join(recent_job_clauses)}",
+                    tuple(recent_job_params),
+                ).fetchall()
+                job_ids = [str(row[0]) for row in job_id_rows if row[0]]
+                outbox_clauses: list[str] = []
+                outbox_params: list[Any] = []
+                if sum_ids:
+                    placeholders = ",".join("?" for _ in sum_ids)
+                    outbox_clauses.append(f"summary_run_id IN ({placeholders})")
+                    outbox_params.extend(sum_ids)
+                if job_ids:
+                    placeholders = ",".join("?" for _ in job_ids)
+                    outbox_clauses.append(f"job_id IN ({placeholders})")
+                    outbox_params.extend(job_ids)
+                if outbox_clauses:
+                    active_outbox = self._conn.execute(
+                        f"""
+                        SELECT 1 FROM delivery_outbox
+                        WHERE status IN ('pending', 'retry', 'sending')
+                          AND ({' OR '.join(outbox_clauses)})
+                        LIMIT 1
+                        """,
+                        tuple(outbox_params),
+                    ).fetchone()
+                    if active_outbox is not None:
+                        self._conn.rollback()
+                        return False
+
+                quarantine_move()
+                moved = True
+                self._conn.execute(
+                    """
+                    UPDATE daily_package_runs
+                    SET output_dir = NULL, package_json_path = NULL, package_md_path = NULL
+                    WHERE run_id = ?
+                    """,
+                    (package_run_id,),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE daily_summary_runs
+                    SET output_dir = NULL, summary_path = NULL
+                    WHERE package_run_id = ?
+                    """,
+                    (package_run_id,),
+                )
+                if sum_ids:
+                    placeholders = ",".join("?" for _ in sum_ids)
+                    self._conn.execute(
+                        f"""
+                        UPDATE daily_summary_records
+                        SET summary_path = NULL
+                        WHERE package_run_id = ? OR run_id IN ({placeholders})
+                        """,
+                        (package_run_id, *sum_ids),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE daily_summary_records SET summary_path = NULL WHERE package_run_id = ?",
+                        (package_run_id,),
+                    )
+                self._conn.commit()
+                return True
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                if moved:
+                    try:
+                        rollback_move()
+                    except OSError:
+                        pass
+                raise
+
     def vacuum(self) -> None:
         with self._lock:
             self._conn.commit()
             self._conn.execute("VACUUM")
+
+    def vacuum_into(self, target_path: str | Path, *, verify_fts: bool = True) -> dict[str, Any]:
+        target = Path(target_path).expanduser().resolve()
+        if str(self.database_path) != ":memory:" and target == self.database_path.resolve():
+            raise ValueError("vacuum_into target_path must differ from the source database path")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            reserve_fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise FileExistsError(f"vacuum_into target already exists: {target}") from exc
+        try:
+            reserve_st = os.fstat(reserve_fd)
+            reserved_id = (int(reserve_st.st_dev), int(reserve_st.st_ino))
+        finally:
+            os.close(reserve_fd)
+
+        tmp_target = target.parent / f".{target.name}.vacuum-{uuid.uuid4().hex}.tmp"
+
+        def _cleanup_owned_reservation() -> None:
+            tmp_target.unlink(missing_ok=True)
+            try:
+                cur_st = target.lstat()
+            except OSError:
+                return
+            if (int(cur_st.st_dev), int(cur_st.st_ino)) == reserved_id:
+                target.unlink(missing_ok=True)
+
+        try:
+            checkpoint = self.wal_checkpoint_truncate()
+            with self._lock:
+                page_size = int(self._conn.execute("PRAGMA page_size").fetchone()[0])
+                page_count = int(self._conn.execute("PRAGMA page_count").fetchone()[0])
+                freelist_count = int(self._conn.execute("PRAGMA freelist_count").fetchone()[0])
+                src_db_id = self.get_meta("database_id")
+                src_counts = _vacuum_verification_fingerprint(self._conn)
+                estimated_live_bytes = max(0, page_count - freelist_count) * page_size
+                free_bytes = shutil.disk_usage(target.parent).free
+                required_bytes = int(estimated_live_bytes * 1.15) + (64 * 1024 * 1024)
+                if free_bytes < required_bytes:
+                    raise RuntimeError(
+                        f"Insufficient free disk space for VACUUM INTO: free={free_bytes}B, required>={required_bytes}B"
+                    )
+                before_size = (
+                    self.database_path.stat().st_size if self.database_path.is_file() else (page_count * page_size)
+                )
+                self._conn.commit()
+                escaped_tmp = str(tmp_target).replace("'", "''")
+                self._conn.execute(f"VACUUM INTO '{escaped_tmp}'")
+
+            fts_rebuilt = False
+            verify_conn: sqlite3.Connection | None = None
+            try:
+                verify_conn = sqlite3.connect(str(tmp_target))
+                quick = [str(row[0]) for row in verify_conn.execute("PRAGMA quick_check").fetchall()]
+                if quick != ["ok"]:
+                    raise RuntimeError(f"Compacted database failed quick_check: {quick}")
+                fk_errors = verify_conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_errors:
+                    raise RuntimeError(f"Compacted database failed foreign_key_check: {len(fk_errors)} errors")
+                if verify_fts:
+                    try:
+                        verify_conn.execute("INSERT INTO message_fts(message_fts, rank) VALUES('integrity-check', 1)")
+                    except sqlite3.DatabaseError:
+                        verify_conn.execute("INSERT INTO message_fts(message_fts) VALUES('rebuild')")
+                        verify_conn.commit()
+                        verify_conn.execute("INSERT INTO message_fts(message_fts, rank) VALUES('integrity-check', 1)")
+                        fts_rebuilt = True
+                dst_db_id_row = verify_conn.execute("SELECT value FROM meta WHERE key = 'database_id'").fetchone()
+                dst_db_id = str(dst_db_id_row[0]) if dst_db_id_row is not None else None
+                if dst_db_id != src_db_id:
+                    raise RuntimeError(f"Compacted database_id mismatch: expected {src_db_id}, got {dst_db_id}")
+                dst_counts = _vacuum_verification_fingerprint(verify_conn)
+                if dst_counts != src_counts:
+                    raise RuntimeError(f"Compacted message counts mismatch: expected {src_counts}, got {dst_counts}")
+            finally:
+                if verify_conn is not None:
+                    verify_conn.close()
+
+            cur_target_st = target.lstat()
+            if (int(cur_target_st.st_dev), int(cur_target_st.st_ino)) != reserved_id:
+                raise RuntimeError(f"vacuum_into reservation was replaced externally: {target}")
+            os.replace(tmp_target, target)
+        except Exception:
+            _cleanup_owned_reservation()
+            raise
+
+        after_size = target.stat().st_size
+        return {
+            "target_path": str(target),
+            "before_bytes": int(before_size),
+            "after_bytes": int(after_size),
+            "reclaimed_bytes": int(before_size - after_size),
+            "checkpoint": checkpoint,
+            "fts_verified": bool(verify_fts),
+            "fts_rebuilt": fts_rebuilt,
+        }
 
     def wal_checkpoint_truncate(self) -> dict[str, int]:
         with self._lock:
@@ -6166,28 +7744,47 @@ class ArchiveStore:
 
     def list_events(self, after: int = 0, limit: int = 500) -> dict[str, Any]:
         limit = _bounded_limit(limit)
+        after_cursor = max(0, int(after))
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT seq, source, account_id, event_type, chat_id, message_id, event_at, payload_json
-                FROM events
-                WHERE seq > ?
-                ORDER BY seq ASC
+                SELECT
+                  m.event_seq AS seq,
+                  m.source,
+                  m.account_id,
+                  m.last_event_type AS event_type,
+                  m.chat_id,
+                  m.message_id,
+                  COALESCE(m.last_event_at, m.ingested_at, m.sent_at) AS event_at,
+                  m.topic_id,
+                  m.sender_id,
+                  m.sent_at,
+                  m.edited_at,
+                  m.deleted_at,
+                  m.text,
+                  m.has_media,
+                  m.media_kind,
+                  m.reactions_json
+                FROM messages m
+                WHERE m.event_seq > ?
+                  AND m.event_seq > 0
+                ORDER BY m.event_seq ASC
                 LIMIT ?
                 """,
-                (after, limit),
+                (after_cursor, limit),
             ).fetchall()
-        events = [_row_to_dict(row, json_fields={"payload_json"}) for row in rows]
+        events = [_projected_event_from_message_row(row) for row in rows]
         next_cursor = events[-1]["seq"] if events else after
         return {"items": events, "next_cursor": next_cursor, "has_more": len(events) == limit}
 
     def list_messages_after(self, after_event_seq: int = 0, limit: int = 500) -> dict[str, Any]:
         limit = _bounded_limit(limit)
+        after_cursor = max(0, int(after_event_seq))
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT
-                  e.seq AS event_seq,
+                  m.event_seq AS event_seq,
                   m.source, m.account_id, m.chat_id, m.message_id, m.topic_id, m.sender_id, m.sender_name,
                   m.sender_username, m.sent_at, m.edited_at, m.ingested_at, m.deleted_at,
                   m.text, m.has_media, m.media_kind, m.grouped_id, m.reply_to_message_id,
@@ -6195,12 +7792,7 @@ class ArchiveStore:
                   m.raw_json, m.version,
                   COALESCE(c.title, o.title) AS chat_title,
                   o.title AS origin_title
-                FROM events e
-                JOIN messages m
-                  ON m.source = e.source
-                 AND m.chat_id = e.chat_id
-                 AND m.account_id = e.account_id
-                 AND m.message_id = e.message_id
+                FROM messages m
                 LEFT JOIN chats c
                   ON c.source = m.source
                  AND c.account_id = m.account_id
@@ -6210,12 +7802,12 @@ class ArchiveStore:
                  AND o.account_id = m.account_id
                  AND o.origin_id = m.chat_id
                  AND o.topic_id = COALESCE(m.topic_id, 0)
-                WHERE e.seq > ?
-                  AND e.message_id IS NOT NULL
-                ORDER BY e.seq ASC
+                WHERE m.event_seq > ?
+                  AND m.event_seq > 0
+                ORDER BY m.event_seq ASC
                 LIMIT ?
                 """,
-                (after_event_seq, limit),
+                (after_cursor, limit),
             ).fetchall()
         messages = [_row_to_dict(row, json_fields={"reactions_json", "raw_json"}) for row in rows]
         next_cursor = messages[-1]["event_seq"] if messages else after_event_seq
@@ -6226,14 +7818,8 @@ class ArchiveStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                WITH latest_events AS (
-                  SELECT source, account_id, chat_id, message_id, MAX(seq) AS event_seq
-                  FROM events
-                  WHERE message_id IS NOT NULL
-                  GROUP BY source, account_id, chat_id, message_id
-                )
                 SELECT
-                  e.event_seq AS event_seq,
+                  m.event_seq AS event_seq,
                   m.source, m.account_id, m.chat_id, m.message_id, m.topic_id, m.sender_id, m.sender_name,
                   m.sender_username, m.sent_at, m.edited_at, m.ingested_at, m.deleted_at,
                   m.text, m.has_media, m.media_kind, m.grouped_id, m.reply_to_message_id,
@@ -6242,11 +7828,6 @@ class ArchiveStore:
                   COALESCE(c.title, o.title) AS chat_title,
                   o.title AS origin_title
                 FROM messages m
-                JOIN latest_events e
-                  ON e.source = m.source
-                 AND e.chat_id = m.chat_id
-                 AND e.account_id = m.account_id
-                 AND e.message_id = m.message_id
                 LEFT JOIN chats c
                   ON c.source = m.source
                  AND c.account_id = m.account_id
@@ -6256,7 +7837,8 @@ class ArchiveStore:
                  AND o.account_id = m.account_id
                  AND o.origin_id = m.chat_id
                  AND o.topic_id = COALESCE(m.topic_id, 0)
-                ORDER BY m.sent_at DESC, e.event_seq DESC
+                WHERE m.event_seq > 0
+                ORDER BY m.sent_at DESC, m.event_seq DESC
                 LIMIT ?
                 """,
                 (limit,),
@@ -6454,32 +8036,7 @@ class ArchiveStore:
             "message_points": dict(points),
         }
 
-    def _insert_event(
-        self,
-        source: str,
-        account_id: str,
-        event_type: str,
-        chat_id: int,
-        message_id: int | None,
-        event_at: str,
-        payload: dict[str, Any],
-    ) -> int:
-        cur = self._conn.execute(
-            """
-            INSERT INTO events(source, account_id, event_type, chat_id, message_id, event_at, payload_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                source,
-                account_id,
-                event_type,
-                chat_id,
-                message_id,
-                event_at,
-                json.dumps(payload, ensure_ascii=False, default=str),
-            ),
-        )
-        return int(cur.lastrowid)
+
 
     def _has_table(self, name: str) -> bool:
         row = self._conn.execute(
@@ -6717,6 +8274,20 @@ class ArchiveStore:
         )
         self._conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS events (
+              seq INTEGER PRIMARY KEY AUTOINCREMENT,
+              source TEXT NOT NULL,
+              account_id TEXT NOT NULL DEFAULT 'default',
+              event_type TEXT NOT NULL,
+              chat_id INTEGER NOT NULL,
+              message_id INTEGER,
+              event_at TEXT NOT NULL,
+              payload_json TEXT NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            """
             INSERT INTO events(seq, source, account_id, event_type, chat_id, message_id, event_at, payload_json)
             SELECT seq, source, 'default', event_type, chat_id, message_id, event_at, payload_json FROM events_v1
             """
@@ -6729,6 +8300,53 @@ class ArchiveStore:
             DROP TABLE events_v1;
             """
         )
+
+
+def _projected_event_from_message_row(row: sqlite3.Row) -> dict[str, Any]:
+    event_type = str(row["event_type"] or "new")
+    message_id = int(row["message_id"])
+    if event_type == "delete":
+        payload: dict[str, Any] = {
+            "message_id": message_id,
+            "deleted_at": row["deleted_at"],
+        }
+    elif event_type == "reaction":
+        raw_reactions = row["reactions_json"]
+        reactions: Any = None
+        if isinstance(raw_reactions, str) and raw_reactions:
+            try:
+                reactions = json.loads(raw_reactions)
+            except json.JSONDecodeError:
+                reactions = raw_reactions
+        payload = {
+            "message_id": message_id,
+            "reactions": reactions,
+        }
+    else:
+        payload = {
+            "source": row["source"],
+            "account_id": row["account_id"],
+            "chat_id": int(row["chat_id"]),
+            "message_id": message_id,
+            "topic_id": row["topic_id"],
+            "sender_id": row["sender_id"],
+            "sent_at": row["sent_at"],
+            "edited_at": row["edited_at"],
+            "deleted_at": row["deleted_at"],
+            "text": row["text"],
+            "has_media": bool(row["has_media"]),
+            "media_kind": row["media_kind"],
+        }
+    return {
+        "seq": int(row["seq"]),
+        "source": row["source"],
+        "account_id": row["account_id"],
+        "event_type": event_type,
+        "chat_id": int(row["chat_id"]),
+        "message_id": message_id,
+        "event_at": str(row["event_at"]),
+        "payload_json": payload,
+    }
 
 
 def _message_payload(message: MessageRecord) -> dict[str, Any]:
@@ -7027,6 +8645,92 @@ def _unlink_file_confirmed(file_path: str) -> bool:
         except OSError:
             pass
     return True
+
+
+def _parse_pending_paths(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    text = str(raw)
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(item) for item in parsed if item]
+        except json.JSONDecodeError:
+            pass
+    return [text]
+
+
+def _encode_pending_paths(paths: list[str]) -> str | None:
+    unique = [str(p) for p in dict.fromkeys(paths) if p]
+    if not unique:
+        return None
+    if len(unique) == 1:
+        return unique[0]
+    return json.dumps(unique, ensure_ascii=False)
+
+
+def collect_package_json_media_refs(pkg_json: Path) -> tuple[set[str], str | None]:
+    """Parse a retained daily `package.json` and return `(resolved_media_paths, error_or_none)`."""
+    try:
+        payload = json.loads(pkg_json.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return set(), str(exc)
+    if not isinstance(payload, dict):
+        return set(), "root payload is not a JSON object"
+    refs: set[str] = set()
+    for section in ("important_origins", "point_origins"):
+        section_items = payload.get(section)
+        if section_items is None:
+            continue
+        if not isinstance(section_items, list):
+            return set(), f"{section} is not a list"
+        for origin_item in section_items:
+            if not isinstance(origin_item, dict):
+                continue
+            for msg in origin_item.get("messages") or []:
+                if not isinstance(msg, dict):
+                    continue
+                for media in msg.get("media_files") or []:
+                    if isinstance(media, dict) and media.get("file_path"):
+                        refs.add(str(Path(str(media["file_path"])).expanduser().resolve()))
+    normal_groups = payload.get("normal_groups")
+    if normal_groups is not None:
+        if not isinstance(normal_groups, list):
+            return set(), "normal_groups is not a list"
+        for grp in normal_groups:
+            if not isinstance(grp, dict):
+                continue
+            for origin_item in grp.get("origins") or []:
+                if not isinstance(origin_item, dict):
+                    continue
+                for msg in origin_item.get("messages") or []:
+                    if not isinstance(msg, dict):
+                        continue
+                    for media in msg.get("media_files") or []:
+                        if isinstance(media, dict) and media.get("file_path"):
+                            refs.add(str(Path(str(media["file_path"])).expanduser().resolve()))
+    return refs, None
+
+
+def _vacuum_verification_fingerprint(connection: sqlite3.Connection) -> tuple[int, ...]:
+    msg_cols = {str(row[1]) for row in connection.execute("PRAGMA table_info(messages)").fetchall()}
+    if "event_seq" in msg_cols:
+        mrow = connection.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT CASE WHEN event_seq > 0 THEN event_seq END), COALESCE(MAX(event_seq), 0) FROM messages"
+        ).fetchone()
+        base = tuple(int(x or 0) for x in mrow)
+    else:
+        mrow = connection.execute("SELECT COUNT(*) FROM messages").fetchone()
+        base = (int(mrow[0] or 0),)
+    has_events = (
+        connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'").fetchone()
+        is not None
+    )
+    if has_events:
+        erow = connection.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM events").fetchone()
+        return base + tuple(int(x or 0) for x in erow)
+    return base
 
 
 def _bounded_limit(limit: int, max_limit: int = 1000) -> int:

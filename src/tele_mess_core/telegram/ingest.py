@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from datetime import datetime, timedelta, timezone as dt_timezone
 import functools
 import json
@@ -748,7 +749,7 @@ class TelegramArchiveService:
                     if getattr(message, "reactions", None)
                     else None,
                     raw_json=json.dumps(_safe_dict(message), ensure_ascii=False, default=str)
-                    if capture_media_metadata and (not is_sticker_like or download_stickers)
+                    if capture_media_metadata and captures_media
                     else None,
                 )
                 return built_record
@@ -760,14 +761,45 @@ class TelegramArchiveService:
                 record: MessageRecord,
             ) -> dict[str, Any] | None:
                 nonlocal enqueued_media
+                raw_media = getattr(message, "media", None)
+                if raw_media is None:
+                    return None
                 download_media = bool(effective.get("download_media", False))
                 download_stickers = bool(effective.get("download_stickers", False))
                 should_download = download_stickers if is_sticker_like else download_media
-                if not should_download or not _message_media_downloadable(
+                if not _message_media_downloadable(
                     message,
-                    include_stickers=is_sticker_like,
+                    include_stickers=True if is_sticker_like else False,
                 ):
-                    return None
+                    return {
+                        "skip_reason": "media_removed_on_edit",
+                        "only_if_replace": True,
+                        "supersede_existing_media": True,
+                        "media_kind": record.media_kind,
+                        "is_sticker_like": is_sticker_like,
+                        "max_attempts": self.media_download.effective_max_attempts(),
+                        "target_edited_at": record.edited_at,
+                    }
+                if not should_download:
+                    return {
+                        "skip_reason": "policy_disabled",
+                        "only_if_replace": True,
+                        "supersede_existing_media": False,
+                        "media_kind": record.media_kind,
+                        "is_sticker_like": is_sticker_like,
+                        "max_attempts": self.media_download.effective_max_attempts(),
+                        "target_edited_at": record.edited_at,
+                    }
+                max_bytes = self.media_download.max_file_size_bytes()
+                known_size = _message_media_size_bytes(message)
+                if max_bytes is not None and known_size is not None and known_size > max_bytes:
+                    return {
+                        "skip_reason": "media_too_large",
+                        "media_kind": record.media_kind,
+                        "is_sticker_like": is_sticker_like,
+                        "max_attempts": self.media_download.effective_max_attempts(),
+                        "target_edited_at": record.edited_at,
+                    }
                 enqueued_media = True
                 return {
                     "media_kind": record.media_kind,
@@ -933,12 +965,22 @@ class TelegramArchiveService:
                 ),
                 None,
             )
-            if refreshed_msg is None or isinstance(refreshed_msg, MessageService):
+            if refreshed_msg is None:
+                self.store.cancel_media_download_job(
+                    job_id,
+                    reason="message_not_found",
+                    expected_claim_token=claim_token,
+                    expected_generation=self._account_generation,
+                    supersede_existing_media=False,
+                )
+                return
+            if isinstance(refreshed_msg, MessageService):
                 self.store.cancel_media_download_job(
                     job_id,
                     reason="media_unavailable",
                     expected_claim_token=claim_token,
                     expected_generation=self._account_generation,
+                    supersede_existing_media=replace_existing,
                 )
                 return
 
@@ -963,6 +1005,19 @@ class TelegramArchiveService:
                     reason="media_unavailable",
                     expected_claim_token=claim_token,
                     expected_generation=self._account_generation,
+                    supersede_existing_media=replace_existing,
+                )
+                return
+
+            max_bytes = self.media_download.max_file_size_bytes()
+            refreshed_size = _message_media_size_bytes(refreshed_msg)
+            if max_bytes is not None and refreshed_size is not None and refreshed_size > max_bytes:
+                self.store.cancel_media_download_job(
+                    job_id,
+                    reason="media_too_large",
+                    expected_claim_token=claim_token,
+                    expected_generation=self._account_generation,
+                    supersede_existing_media=replace_existing,
                 )
                 return
 
@@ -979,7 +1034,32 @@ class TelegramArchiveService:
                 shutil.rmtree(attempt_dir, ignore_errors=True)
             attempt_dir.mkdir(parents=True, exist_ok=True)
 
-            downloaded = await refreshed_msg.download_media(file=str(attempt_dir))
+            try:
+                if max_bytes is not None and _accepts_progress_callback(refreshed_msg.download_media):
+                    def _progress_guard(current: int, total: int | None = None) -> None:
+                        if (total is not None and int(total) > max_bytes) or int(current) > max_bytes:
+                            raise _MediaTooLargeAbort(f"media exceeds max_file_size_mb ({max_bytes} bytes)")
+
+                    downloaded = await refreshed_msg.download_media(
+                        file=str(attempt_dir),
+                        progress_callback=_progress_guard,
+                    )
+                else:
+                    downloaded = await refreshed_msg.download_media(file=str(attempt_dir))
+            except _MediaTooLargeAbort:
+                shutil.rmtree(attempt_dir, ignore_errors=True)
+                attempt_dir = None
+                if self._stop_if_generation_stale():
+                    return
+                self.store.cancel_media_download_job(
+                    job_id,
+                    reason="media_too_large",
+                    expected_claim_token=claim_token,
+                    expected_generation=self._account_generation,
+                    supersede_existing_media=replace_existing,
+                )
+                return
+
             if self._stop_if_generation_stale():
                 return
             if not downloaded:
@@ -993,6 +1073,18 @@ class TelegramArchiveService:
                     "media_download_missing",
                     "download_media file path does not exist",
                 )
+            current_max_bytes = self.media_download.max_file_size_bytes()
+            if current_max_bytes is not None and staged_path.stat().st_size > current_max_bytes:
+                shutil.rmtree(attempt_dir, ignore_errors=True)
+                attempt_dir = None
+                self.store.cancel_media_download_job(
+                    job_id,
+                    reason="media_too_large",
+                    expected_claim_token=claim_token,
+                    expected_generation=self._account_generation,
+                    supersede_existing_media=replace_existing,
+                )
+                return
 
             planned_final_path: Path | None = None
             for suffix_index in range(8):
@@ -1665,7 +1757,7 @@ def _user_record(account_id: str, user: Any) -> UserRecord:
         display_name=_display_name(user),
         is_bot=bool(getattr(user, "bot", False)),
         updated_at=utc_now_iso(),
-        raw_json=json.dumps(_safe_dict(user), ensure_ascii=False, default=str),
+        raw_json=None,
     )
 
 
@@ -1757,6 +1849,81 @@ def _seconds_until_iso(iso_timestamp: str) -> float:
         return max(0.0, delta)
     except ValueError:
         return 0.0
+
+
+class _MediaTooLargeAbort(Exception):
+    """Raised by download progress callback when media exceeds global max_file_size_mb."""
+
+
+def _accepts_progress_callback(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "progress_callback":
+            return True
+    return False
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _photo_max_size_bytes(photo: Any) -> int | None:
+    if photo is None:
+        return None
+    best = 0
+    for item in getattr(photo, "sizes", None) or ():
+        s = _positive_int(getattr(item, "size", None))
+        if s is not None and s > best:
+            best = s
+        nested = getattr(item, "sizes", None)
+        if isinstance(nested, (list, tuple)):
+            for sub in nested:
+                sub_s = _positive_int(sub)
+                if sub_s is not None and sub_s > best:
+                    best = sub_s
+    return best if best > 0 else None
+
+
+def _message_media_size_bytes(message: Any) -> int | None:
+    media = getattr(message, "media", None)
+    if media is None:
+        return None
+    # Telethon download_media() on MessageMediaWebPage selects `webpage.document or webpage.photo`,
+    # whereas Message.file prefers `webpage.photo`. Resolve the exact downloadable attachment first.
+    if type(media).__name__ == "MessageMediaWebPage":
+        webpage = getattr(media, "webpage", None)
+        if type(webpage).__name__ != "WebPage":
+            return None
+        web_doc = getattr(webpage, "document", None)
+        if web_doc is not None:
+            return _positive_int(getattr(web_doc, "size", None))
+        return _photo_max_size_bytes(getattr(webpage, "photo", None))
+
+    for candidate in (media, getattr(media, "document", None)):
+        if candidate is None:
+            continue
+        candidate_size = _positive_int(getattr(candidate, "size", None))
+        if candidate_size is not None:
+            return candidate_size
+
+    photo = media if type(media).__name__ == "Photo" else getattr(media, "photo", None)
+    photo_size = _photo_max_size_bytes(photo)
+    if photo_size is not None:
+        return photo_size
+
+    file_info = getattr(message, "file", None)
+    if file_info is not None:
+        return _positive_int(getattr(file_info, "size", None))
+    return None
 
 
 def _message_media_downloadable(message: Any, *, include_stickers: bool = False) -> bool:

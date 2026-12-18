@@ -9,7 +9,7 @@ from tele_mess_core.media import MEDIA_TYPES
 from tele_mess_core.models import DEFAULT_TIMEZONE
 
 
-API_CONTRACT_VERSION = "2026-11-20.1"
+API_CONTRACT_VERSION = "2026-12-18.1"
 API_MANIFEST_PATH = "/manage/api-manifest"
 MCP_PATH = "/mcp"
 OPENAPI_PATH = "/openapi.json"
@@ -575,9 +575,14 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "chat_id": {"type": "integer"},
             "message_id": {"type": "integer"},
             "event_at": {"type": "string"},
-            "payload_json": {"type": "object", "nullable": True},
+            "payload_json": {
+                "type": "object",
+                "nullable": True,
+                "description": "Compact compatibility summary of the message's latest state transition.",
+            },
         },
         required=["seq", "source", "account_id", "event_type"],
+        description="Latest per-message state transition projected at its current monotonic event sequence.",
     ),
     "MediaFile": _object(
         {
@@ -1005,12 +1010,16 @@ API_ENDPOINTS: tuple[ApiEndpoint, ...] = (
         "GET",
         "/sync/events",
         "sync",
-        "Return raw event rows after a cursor.",
+        "Return latest per-message state transition events after a cursor.",
         query=(
             ApiParam("after", "integer", default=0, description="Last consumed event sequence."),
             COMMON_LIMIT_PARAM,
         ),
         response_schema="EventPage",
+        notes=(
+            "Projects at most one latest state transition per archived message ordered by monotonic seq; "
+            "intermediate per-message historical events are coalesced into the latest transition."
+        ),
     ),
     ApiEndpoint(
         "GET",

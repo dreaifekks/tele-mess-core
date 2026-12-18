@@ -1440,7 +1440,7 @@ def _run_ai_analysis_pipeline(
         important_artifact = _static_artifact(
             task="important_daily_summary",
             output_path=important_summary_path,
-            content="# Important Daily Summary\n\n_No important-origin messages were archived for this date._\n",
+            content=NO_IMPORTANT_DAILY_SUMMARY_MD,
             metadata={"package_run_id": package_payload.get("run_id")},
         )
 
@@ -1469,7 +1469,7 @@ def _run_ai_analysis_pipeline(
         point_summary_artifact = _static_artifact(
             task="daily_point_summary",
             output_path=point_summary_path,
-            content="# Daily Message Point Summary\n\n_No message points were extracted for this date._\n",
+            content=NO_POINT_DAILY_SUMMARY_MD,
             metadata={
                 "package_run_id": package_payload.get("run_id"),
                 "point_count": 0,
@@ -1862,6 +1862,29 @@ def _daily_point_summary_prompt(
     )
 
 
+NO_IMPORTANT_DAILY_SUMMARY_MD = (
+    "# Important Daily Summary\n\n_No important-origin messages were archived for this date._\n"
+)
+NO_POINT_DAILY_SUMMARY_MD = (
+    "# Daily Message Point Summary\n\n_No message points were extracted for this date._\n"
+)
+
+
+def format_combined_daily_summary(
+    *,
+    important_content: str,
+    point_content: str,
+) -> str:
+    return (
+        "# Daily Analysis\n\n"
+        "## Important Full Summary\n\n"
+        + str(important_content or "").strip()
+        + "\n\n## Daily Message Point Summary\n\n"
+        + str(point_content or "").strip()
+        + "\n"
+    )
+
+
 def _write_combined_daily_summary(
     path: Path,
     *,
@@ -1869,13 +1892,75 @@ def _write_combined_daily_summary(
     point_content: str,
 ) -> None:
     path.write_text(
-        "# Daily Analysis\n\n"
-        "## Important Full Summary\n\n"
-        + str(important_content or "").strip()
-        + "\n\n## Daily Message Point Summary\n\n"
-        + str(point_content or "").strip()
-        + "\n",
+        format_combined_daily_summary(
+            important_content=important_content,
+            point_content=point_content,
+        ),
         encoding="utf-8",
+    )
+
+
+def can_reconstruct_daily_summary(
+    store: ArchiveStore,
+    summary_run_id: str,
+    *,
+    expect_important: bool = False,
+) -> bool:
+    legacy = store.get_daily_summary_record(summary_id=summary_run_id, include_deleted=True)
+    if legacy is not None and legacy.get("content_md") is not None:
+        return True
+    point_rec = store.get_daily_summary_record(
+        run_id=summary_run_id,
+        record_type="point_daily",
+        include_deleted=True,
+    )
+    if point_rec is None or point_rec.get("content_md") is None:
+        return False
+    if expect_important:
+        important_rec = store.get_daily_summary_record(
+            run_id=summary_run_id,
+            record_type="important_daily",
+            include_deleted=True,
+        )
+        if important_rec is None or important_rec.get("content_md") is None:
+            return False
+    return True
+
+
+def reconstruct_daily_summary_markdown(
+    store: ArchiveStore,
+    run_id: str,
+    *,
+    include_deleted: bool = True,
+) -> str | None:
+    legacy = store.get_daily_summary_record(summary_id=run_id, include_deleted=include_deleted)
+    if legacy is not None and legacy.get("content_md") is not None:
+        return str(legacy["content_md"])
+    important_rec = store.get_daily_summary_record(
+        run_id=run_id,
+        record_type="important_daily",
+        include_deleted=include_deleted,
+    )
+    point_rec = store.get_daily_summary_record(
+        run_id=run_id,
+        record_type="point_daily",
+        include_deleted=include_deleted,
+    )
+    if important_rec is None and point_rec is None:
+        return None
+    important_md = (
+        str(important_rec["content_md"])
+        if (important_rec is not None and important_rec.get("content_md") is not None)
+        else NO_IMPORTANT_DAILY_SUMMARY_MD
+    )
+    point_md = (
+        str(point_rec["content_md"])
+        if (point_rec is not None and point_rec.get("content_md") is not None)
+        else NO_POINT_DAILY_SUMMARY_MD
+    )
+    return format_combined_daily_summary(
+        important_content=important_md,
+        point_content=point_md,
     )
 
 
@@ -2245,21 +2330,26 @@ def read_run_content(store: ArchiveStore, run_type: str, run_id: str, content_fo
         if item is None:
             raise ValueError("Unknown daily package run")
         path = item.get("package_json_path") if content_format == "json" else item.get("package_md_path")
+        if not path:
+            raise ValueError(f"Daily package intermediate files have expired for run: {run_id}")
     elif run_type == "summary":
         item = store.get_daily_summary_run(run_id)
         if item is None:
             raise ValueError("Unknown daily summary run")
         path = item.get("summary_path")
         content_format = "md"
-        if path and Path(str(path)).is_file():
-            return Path(str(path)).read_text(encoding="utf-8"), "text/markdown; charset=utf-8"
-        record = store.get_daily_summary_record(summary_id=run_id)
-        if record is not None and record.get("content_md") is not None:
-            return str(record["content_md"]), "text/markdown; charset=utf-8"
+        if path:
+            try:
+                return Path(str(path)).read_text(encoding="utf-8"), "text/markdown; charset=utf-8"
+            except FileNotFoundError:
+                pass
+        reconstructed = reconstruct_daily_summary_markdown(store, run_id, include_deleted=True)
+        if reconstructed is not None:
+            return reconstructed, "text/markdown; charset=utf-8"
+        if not path:
+            raise ValueError(f"Daily summary artifact files have expired for run: {run_id}")
     else:
         raise ValueError("Unknown run type")
-    if not path:
-        raise ValueError("Run content is not available")
     file_path = Path(str(path))
     if not file_path.is_file():
         raise ValueError("Run content file is missing")

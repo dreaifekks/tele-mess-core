@@ -1826,6 +1826,7 @@
         "type": "object"
       },
       "Event": {
+        "description": "Latest per-message state transition projected at its current monotonic event sequence.",
         "properties": {
           "account_id": {
             "type": "string"
@@ -1843,6 +1844,7 @@
             "type": "integer"
           },
           "payload_json": {
+            "description": "Compact compatibility summary of the message's latest state transition.",
             "type": [
               "object",
               "null"
@@ -3060,8 +3062,8 @@
   },
   "info": {
     "title": "tele-mess-core API",
-    "version": "2026-11-20.1",
-    "x-contract-hash": "160d630fc8c8273d"
+    "version": "2026-12-18.1",
+    "x-contract-hash": "42c5c1037d6d8994"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -7020,6 +7022,7 @@
     },
     "/sync/events": {
       "get": {
+        "description": "Projects at most one latest state transition per archived message ordered by monotonic seq; intermediate per-message historical events are coalesced into the latest transition.",
         "operationId": "get_sync_events",
         "parameters": [
           {
@@ -7093,7 +7096,7 @@
             "ApiTokenAuth": []
           }
         ],
-        "summary": "Return raw event rows after a cursor.",
+        "summary": "Return latest per-message state transition events after a cursor.",
         "tags": [
           "sync"
         ]

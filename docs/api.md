@@ -2,8 +2,8 @@
 
 This file is generated from `tele_mess_core.server.contracts`.
 
-- Contract version: `2026-11-20.1`
-- Contract hash: `160d630fc8c8273d`
+- Contract version: `2026-12-18.1`
+- Contract hash: `42c5c1037d6d8994`
 - Runtime manifest: `/manage/api-manifest`
 - OpenAPI: `/openapi.json`
 
@@ -21,7 +21,7 @@ The built-in console and generated documentation endpoints are public on the loc
 - `GET /docs/api.md` (docs, public) - Return the generated Markdown API reference.
 - `GET /healthz` (sync, token) - Return health and archive state.
 - `GET /sync/state` (sync, token) - Return archive sync state.
-- `GET /sync/events` (sync, token) - Return raw event rows after a cursor.
+- `GET /sync/events` (sync, token) - Return latest per-message state transition events after a cursor.
 - `GET /sync/messages` (sync, token) - Return message rows after a cursor or the latest messages.
 - `GET /sync/accounts` (sync, token) - Return archive account metadata.
 - `GET /sync/chats` (sync, token) - Return archived chat metadata.
@@ -152,7 +152,7 @@ Response: `StateResponse`
 
 ### GET /sync/events
 
-Return raw event rows after a cursor.
+Return latest per-message state transition events after a cursor.
 
 - Tag: `sync`
 - Auth: `required`
@@ -1518,6 +1518,8 @@ Response: `McpJsonRpcResponse`
 | `detail` | `string` | no |
 
 ### Event
+
+Latest per-message state transition projected at its current monotonic event sequence.
 
 | Field | Type | Required |
 | --- | --- | --- |

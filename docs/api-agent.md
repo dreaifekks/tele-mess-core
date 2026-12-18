@@ -2,8 +2,8 @@
 
 This file is generated from `tele_mess_core.server.contracts` for quick agent lookup.
 
-- Contract version: `2026-11-20.1`
-- Contract hash: `160d630fc8c8273d`
+- Contract version: `2026-12-18.1`
+- Contract hash: `42c5c1037d6d8994`
 - Full reference: `docs/api.md`
 - OpenAPI snapshot: `docs/openapi.json`
 - Runtime manifest: `/manage/api-manifest`

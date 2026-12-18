@@ -34,6 +34,13 @@ class MediaDownloadConfig:
     max_attempts: int | None = None
     max_retry_delay_seconds: float = 3600.0
     stale_seconds: float = 300.0
+    max_file_size_mb: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_file_size_mb is not None:
+            if isinstance(self.max_file_size_mb, bool) or int(self.max_file_size_mb) <= 0:
+                raise ValueError("telegram.media_download.max_file_size_mb must be a positive integer")
+            self.max_file_size_mb = int(self.max_file_size_mb)
 
     def effective_max_attempts(self) -> int:
         if self.max_attempts is not None:
@@ -41,6 +48,11 @@ class MediaDownloadConfig:
         if self.retries is not None:
             return max(1, int(self.retries) + 1)
         return 8
+
+    def max_file_size_bytes(self) -> int | None:
+        if self.max_file_size_mb is None:
+            return None
+        return int(self.max_file_size_mb) * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -328,12 +340,25 @@ def _parse_media_download(raw: Any) -> MediaDownloadConfig:
         raise ValueError("telegram.media_download must be a mapping")
     retries_raw = raw.get("retries")
     max_attempts_raw = raw.get("max_attempts")
+    max_file_size_raw = raw.get("max_file_size_mb")
+    max_file_size_mb: int | None = None
+    if max_file_size_raw not in (None, ""):
+        if isinstance(max_file_size_raw, bool):
+            raise ValueError("telegram.media_download.max_file_size_mb must be a positive integer")
+        try:
+            parsed_limit = int(max_file_size_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("telegram.media_download.max_file_size_mb must be a positive integer") from exc
+        if parsed_limit <= 0 or str(max_file_size_raw).strip() != str(parsed_limit):
+            raise ValueError("telegram.media_download.max_file_size_mb must be a positive integer")
+        max_file_size_mb = parsed_limit
     return MediaDownloadConfig(
         retries=max(0, int(retries_raw)) if retries_raw is not None else None,
         retry_delay_seconds=max(0.0, float(raw.get("retry_delay_seconds", 1.0))),
         max_attempts=max(1, int(max_attempts_raw)) if max_attempts_raw is not None else None,
         max_retry_delay_seconds=max(0.0, float(raw.get("max_retry_delay_seconds", 3600.0))),
         stale_seconds=max(1.0, float(raw.get("stale_seconds", 300.0))),
+        max_file_size_mb=max_file_size_mb,
     )
 
 

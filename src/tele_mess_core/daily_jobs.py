@@ -237,6 +237,13 @@ def enqueue_daily_summary_job(
         completed = store.find_completed_daily_summary_job(dedupe_key)
         if completed is not None:
             return completed
+    if package_run_id and package is not None and package.get("status") == "completed":
+        pkg_json_path = package.get("package_json_path")
+        if not pkg_json_path or not Path(str(pkg_json_path)).is_file():
+            raise ValueError(
+                f"Daily package intermediate files have expired for run {package_run_id}; "
+                "enqueue by date and scope to build a fresh package"
+            )
     now = utc_now_iso()
     job = DailySummaryJobRecord(
         job_id=f"job_{uuid.uuid4().hex[:12]}",
@@ -254,7 +261,10 @@ def enqueue_daily_summary_job(
         updated_at=now,
     )
     try:
-        return store.insert_daily_summary_job(job)
+        return store.insert_daily_summary_job(
+            job,
+            require_completed_package_files=bool(package_run_id),
+        )
     except sqlite3.IntegrityError:
         raced = store.find_active_daily_summary_job(dedupe_key)
         if raced is None:

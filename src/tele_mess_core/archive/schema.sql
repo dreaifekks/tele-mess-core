@@ -145,6 +145,10 @@ CREATE TABLE IF NOT EXISTS messages (
   reactions_json TEXT,
   raw_json TEXT,
   version INTEGER NOT NULL DEFAULT 1,
+  event_seq INTEGER NOT NULL DEFAULT 0,
+  last_event_type TEXT NOT NULL DEFAULT 'new',
+  last_event_at TEXT,
+  is_imported INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (source, account_id, chat_id, message_id)
 );
 
@@ -350,17 +354,6 @@ CREATE TABLE IF NOT EXISTS daily_message_points (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS events (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  source TEXT NOT NULL,
-  account_id TEXT NOT NULL DEFAULT 'default',
-  event_type TEXT NOT NULL,
-  chat_id INTEGER NOT NULL,
-  message_id INTEGER,
-  event_at TEXT NOT NULL,
-  payload_json TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS media_download_jobs (
   job_id TEXT PRIMARY KEY,
   source TEXT NOT NULL DEFAULT 'telegram',
@@ -419,11 +412,11 @@ CREATE INDEX IF NOT EXISTS idx_daily_summary_records_type_date ON daily_summary_
 CREATE INDEX IF NOT EXISTS idx_daily_message_points_run ON daily_message_points(run_id, occurred_at, point_id);
 CREATE INDEX IF NOT EXISTS idx_daily_message_points_lookup ON daily_message_points(date, source, account_id, origin_id, topic_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_daily_message_points_importance ON daily_message_points(date, importance_score, occurred_at);
-CREATE INDEX IF NOT EXISTS idx_events_seq ON events(seq);
-CREATE INDEX IF NOT EXISTS idx_events_chat_msg ON events(source, account_id, chat_id, message_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_event_seq
+ON messages(event_seq)
+WHERE event_seq > 0;
 CREATE INDEX IF NOT EXISTS idx_messages_sent_at ON messages(sent_at);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(source, account_id, sender_id);
-CREATE INDEX IF NOT EXISTS idx_messages_deleted ON messages(deleted_at);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
   text,
