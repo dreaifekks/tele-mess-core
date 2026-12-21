@@ -943,6 +943,8 @@ def _set_meta(connection: sqlite3.Connection, key: str, value: str) -> None:
 
 
 def _ensure_column(connection: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    if not _table_exists(connection, table):
+        return
     rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
     names = {str(row[1]) for row in rows}
     if column not in names:

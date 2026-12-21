@@ -363,11 +363,12 @@ class StorageCompactionMixin:
             raise ValueError("batch_size must be at least 1")
         before = self.plain_text_message_raw_json_stats()
         raw_bytes = int(before["raw_json_bytes"])
+        with self._lock:
+            where_filter = self._non_imported_plain_text_sql_filter_unlocked()
         removed_count = 0
         last_rowid = 0
         while True:
             with self._lock:
-                where_filter = self._non_imported_plain_text_sql_filter_unlocked()
                 with self._without_secure_delete_unlocked():
                     rows = self._conn.execute(
                         f"""

@@ -1172,5 +1172,53 @@ class MediaCapAndCleanupTest(StorageArchiveTestBase):
                 empty_store.close()
 
 
+    def test_empty_archive_with_stale_pending_or_missing_active_row_refuses_unreferenced_deletion(self) -> None:
+        for case in ("stale_pending", "missing_active"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                empty_store = ArchiveStore(root / "archive.db")
+                empty_store.initialize()
+                try:
+                    media_dir = root / "media" / "acc" / "1"
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    keep_file = media_dir / "keep.jpg"
+                    keep_file.write_bytes(b"keep-bytes")
+                    now_iso = "2026-12-18T00:00:00+00:00"
+                    if case == "stale_pending":
+                        empty_store._conn.execute(
+                            """
+                            INSERT INTO media_download_jobs(
+                              job_id, source, account_id, chat_id, message_id, topic_id,
+                              pending_file_path, status, attempts, max_attempts, claim_token,
+                              created_at, updated_at, completed_at
+                            )
+                            VALUES ('mdj_gone', 'telegram', 'acc', 1, 1, 0, ?, 'canceled', 0, 1, 0, ?, ?, ?)
+                            """,
+                            (str(media_dir / "already_gone.bin"), now_iso, now_iso, now_iso),
+                        )
+                        empty_store._conn.commit()
+                    else:
+                        empty_store.upsert_media_file(
+                            MediaFileRecord(
+                                source=SOURCE_TELEGRAM,
+                                account_id="acc",
+                                chat_id=1,
+                                message_id=1,
+                                file_index=0,
+                                file_path=str(media_dir / "missing_on_disk.jpg"),
+                                file_size=10,
+                            )
+                        )
+
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "Refusing destructive media cleanup against an empty archive",
+                    ):
+                        cleanup_media_files(empty_store, unreferenced_action="delete", dry_run=False)
+                    self.assertTrue(keep_file.is_file())
+                finally:
+                    empty_store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,31 @@ validation rules.
 
 ## Unreleased
 
+## 0.3.7 - 2026-12-21
+
+- Consolidated sync cursors onto `messages` (`event_seq`, `last_event_type`,
+  `last_event_at`, `is_imported`) with `meta.last_event_seq` monotonic sequence
+  tracking and phased resumable migration (Schema version 23), dropping the
+  dual-write `events` table while keeping `/sync/events` latest-state
+  compatible (`API_CONTRACT_VERSION = "2026-12-18.1"`).
+- Gated Telegram `messages.raw_json` persistence on `capture_media_metadata`
+  plus downloadable media presence (preserving NDJSON import provenance),
+  stopped writing `users.raw_json`, excluded `raw_json` from daily origin-window
+  reads, and extended `cleanup-raw-json` with `--clear-plain-text`,
+  `--clear-user-raw`, `--prune-ok-operations-days`, and full `--dry-run`
+  eligibility breakdowns.
+- Added `cleanup-daily-packages` (14-day intermediate package directory
+  retention with SQLite summary reconstruction and active job/outbox protection)
+  and `upgrade-db` (`VACUUM INTO` integrity/FTS/fingerprint verification and
+  exclusive `--replace` locking).
+- Added `telegram.media_download.max_file_size_mb` 3-stage media download size
+  enforcement with edit-supersede cleanup, plus `cleanup-media` disk-backed
+  unreferenced media auditing, retained `package.json` reference caching, and
+  SHA-256 hardlink deduplication.
+- Modularized `tele_mess_core.archive` into cohesive domain modules (`base`,
+  `accounts_origins`, `messages_sync`, `media_queue`, `media_cleanup`,
+  `daily_store`, `compaction`) behind the `ArchiveStore` facade.
+
 ## 0.3.6 - 2026-11-21
 
 - Optimized SQLite archive hot paths (Schema version 22): enabled WAL-mode

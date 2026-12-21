@@ -29,6 +29,14 @@ OPERATION_EVENTS_DEFAULT_RETENTION_DAYS = 30
 _HASH_CHUNK_BYTES = 1024 * 1024
 
 
+def _raise_if_empty_archive() -> None:
+    raise RuntimeError(
+        "Refusing destructive media cleanup against an empty archive "
+        "(0 messages and 0 tracked media references); pass allow_empty_archive=True "
+        "or --allow-empty-archive if intentional."
+    )
+
+
 def raw_json_cutoff_for_retention(retention_days: int) -> str:
     if retention_days < 1:
         raise ValueError("retention_days must be at least 1")
@@ -468,6 +476,7 @@ def cleanup_media_files(
                     "SELECT COUNT(*) FROM protected_paths WHERE source_kind = 'package'"
                 ).fetchone()[0]
             )
+            # Pre-check before orphan staging/pending sweeps so an immediately empty archive never mutates .part-* dirs.
             if (
                 not dry_run
                 and unreferenced_action in {"quarantine", "delete"}
@@ -478,11 +487,7 @@ def cleanup_media_files(
                 and next(iter(store.iter_pending_media_file_paths(batch_size=1)), None) is None
                 and _media_root_has_cleanup_targets(media_root, quarantine_root)
             ):
-                raise RuntimeError(
-                    "Refusing destructive media cleanup against an empty archive "
-                    "(0 messages and 0 tracked media references); pass allow_empty_archive=True "
-                    "or --allow-empty-archive if intentional."
-                )
+                _raise_if_empty_archive()
 
             def _is_pkg_protected(raw_candidate: str) -> bool:
                 if package_ref_errors:
@@ -609,6 +614,7 @@ def cleanup_media_files(
 
             acted_unref = 0
             if not dry_run and unreferenced_action in {"quarantine", "delete"}:
+                # Re-check after orphan pending cleanup and on-disk active_files verification.
                 if (
                     unref_count > 0
                     and active_count == 0
@@ -617,11 +623,7 @@ def cleanup_media_files(
                     and store.total_message_count() == 0
                     and not allow_empty_archive
                 ):
-                    raise RuntimeError(
-                        "Refusing destructive media cleanup against an empty archive "
-                        "(0 messages and 0 tracked media references); pass allow_empty_archive=True "
-                        "or --allow-empty-archive if intentional."
-                    )
+                    _raise_if_empty_archive()
                 for row in scratch_conn.execute("SELECT path, dev, ino FROM unref_candidates ORDER BY id ASC"):
                     candidate_str = str(row[0])
                     exp_dev = int(row[1])
