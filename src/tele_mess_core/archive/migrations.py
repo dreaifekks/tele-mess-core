@@ -962,3 +962,253 @@ MIGRATIONS: dict[int, Migration] = {
     22: _migration_22,
     23: _migration_23,
 }
+
+
+def _legacy_daily_summary_records_run_id_is_unique(connection: sqlite3.Connection) -> bool:
+    if not _table_exists(connection, "daily_summary_records"):
+        return False
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'daily_summary_records'"
+    ).fetchone()
+    return bool(row and row[0] and "run_id TEXT NOT NULL UNIQUE" in str(row[0]))
+
+
+def _migrate_daily_summary_records_run_id_unique(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        """
+        BEGIN IMMEDIATE;
+        ALTER TABLE daily_summary_records RENAME TO daily_summary_records_old_unique;
+        CREATE TABLE daily_summary_records (
+          summary_id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          package_run_id TEXT,
+          date TEXT,
+          timezone TEXT,
+          scope_json TEXT,
+          tags_json TEXT,
+          tags_csv TEXT,
+          important INTEGER NOT NULL DEFAULT 0,
+          record_type TEXT NOT NULL DEFAULT 'summary',
+          provider TEXT,
+          title TEXT,
+          content_md TEXT NOT NULL,
+          content_json TEXT,
+          summary_path TEXT,
+          origin_count INTEGER NOT NULL DEFAULT 0,
+          group_count INTEGER NOT NULL DEFAULT 0,
+          image_count INTEGER NOT NULL DEFAULT 0,
+          content_length INTEGER NOT NULL DEFAULT 0,
+          deleted_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO daily_summary_records(
+          summary_id, run_id, package_run_id, date, timezone, scope_json,
+          tags_json, tags_csv, important, record_type, provider, title, content_md, content_json,
+          summary_path, origin_count, group_count, image_count, content_length,
+          deleted_at, created_at, updated_at
+        )
+        SELECT
+          summary_id, run_id, package_run_id, date, timezone, scope_json,
+          tags_json,
+          (
+            SELECT CASE
+              WHEN json_valid(daily_summary_records_old_unique.tags_json)
+              THEN (SELECT group_concat(value, ',') FROM json_each(daily_summary_records_old_unique.tags_json))
+              ELSE NULL
+            END
+          ),
+          important,
+          CASE
+            WHEN content_json IS NOT NULL AND content_json != '' AND json_valid(content_json)
+            THEN COALESCE(CAST(json_extract(content_json, '$.record_type') AS TEXT), 'summary')
+            ELSE 'summary'
+          END,
+          provider, title, content_md, content_json,
+          summary_path, origin_count, group_count, image_count, content_length,
+          NULL, created_at, updated_at
+        FROM daily_summary_records_old_unique;
+        DROP TABLE daily_summary_records_old_unique;
+        CREATE INDEX IF NOT EXISTS idx_daily_summary_records_date ON daily_summary_records(date, created_at);
+        CREATE INDEX IF NOT EXISTS idx_daily_summary_records_package ON daily_summary_records(package_run_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_daily_summary_records_important ON daily_summary_records(important, created_at);
+        CREATE INDEX IF NOT EXISTS idx_daily_summary_records_type_date ON daily_summary_records(record_type, date, created_at);
+        COMMIT;
+        """
+    )
+
+
+def ensure_legacy_pre_v22_schema(connection: sqlite3.Connection) -> None:
+    if _table_exists(connection, "origins") and not _column_exists(connection, "origins", "archived_at"):
+        connection.execute("ALTER TABLE origins ADD COLUMN archived_at TEXT")
+    if _table_exists(connection, "origins") and not _column_exists(connection, "origins", "last_message_at"):
+        connection.execute("ALTER TABLE origins ADD COLUMN last_message_at TEXT")
+    if _table_exists(connection, "origins") and not _column_exists(connection, "origins", "important"):
+        connection.execute("ALTER TABLE origins ADD COLUMN important INTEGER NOT NULL DEFAULT 0")
+    if _table_exists(connection, "backup_policies") and not _column_exists(connection, "backup_policies", "tags"):
+        connection.execute("ALTER TABLE backup_policies ADD COLUMN tags TEXT")
+    _ensure_column(connection, 
+        "backup_policies",
+        "download_stickers",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    _ensure_column(connection, "daily_package_runs", "progress_total", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(connection, "daily_package_runs", "progress_current", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(connection, "daily_package_runs", "progress_label", "TEXT")
+    _ensure_column(connection, "daily_package_runs", "progress_json", "TEXT")
+    _ensure_column(connection, "daily_summary_runs", "progress_total", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(connection, "daily_summary_runs", "progress_current", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(connection, "daily_summary_runs", "progress_label", "TEXT")
+    _ensure_column(connection, "daily_summary_runs", "progress_json", "TEXT")
+    if not _table_exists(connection, "daily_summary_jobs"):
+        connection.execute(
+            """
+            CREATE TABLE daily_summary_jobs (
+              job_id TEXT PRIMARY KEY,
+              status TEXT NOT NULL,
+              date TEXT,
+              timezone TEXT,
+              scope_json TEXT,
+              package_run_id TEXT,
+              summary_run_id TEXT,
+              provider TEXT,
+              progress_total INTEGER NOT NULL DEFAULT 0,
+              progress_current INTEGER NOT NULL DEFAULT 0,
+              progress_label TEXT,
+              progress_json TEXT,
+              cancel_requested_at TEXT,
+              error TEXT,
+              started_at TEXT NOT NULL,
+              finished_at TEXT,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+    if _legacy_daily_summary_records_run_id_is_unique(connection):
+        _migrate_daily_summary_records_run_id_unique(connection)
+    if _table_exists(connection, "daily_summary_records") and not _column_exists(connection, "daily_summary_records", "tags_csv"):
+        connection.execute("ALTER TABLE daily_summary_records ADD COLUMN tags_csv TEXT")
+        connection.execute(
+            """
+            UPDATE daily_summary_records
+            SET tags_csv = (
+              SELECT group_concat(value, ',')
+              FROM json_each(daily_summary_records.tags_json)
+            )
+            WHERE tags_json IS NOT NULL AND tags_json != '' AND json_valid(tags_json)
+            """
+        )
+    _ensure_column(connection, "daily_summary_records", "deleted_at", "TEXT")
+    if _table_exists(connection, "delivery_outbox") and _column_exists(connection, "delivery_outbox", "content_kind"):
+        needs_outbox_repair = (
+            not _column_exists(connection, "delivery_outbox", "claim_token")
+            or not _column_exists(connection, "delivery_outbox", "send_random_id")
+            or connection.execute(
+                "SELECT 1 FROM delivery_outbox WHERE send_random_id IS NULL LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if needs_outbox_repair:
+            if connection.in_transaction:
+                connection.commit()
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                _migration_20(connection)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+    if _table_exists(connection, "media_download_jobs"):
+        needs_media_jobs_repair = (
+            not _column_exists(connection, "media_download_jobs", "replace_existing")
+            or not _column_exists(connection, "media_download_jobs", "target_edited_at")
+            or not _column_exists(connection, "media_download_jobs", "pending_file_path")
+        )
+        if needs_media_jobs_repair:
+            if connection.in_transaction:
+                connection.commit()
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                _migration_21(connection)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+
+def migrate_legacy_v1_to_v2(connection: sqlite3.Connection, schema_sql: str) -> None:
+    connection.executescript(
+        """
+        DROP TRIGGER IF EXISTS messages_ai;
+        DROP TRIGGER IF EXISTS messages_ad;
+        DROP TRIGGER IF EXISTS messages_au;
+        DROP TABLE IF EXISTS message_fts;
+        ALTER TABLE chats RENAME TO chats_v1;
+        ALTER TABLE users RENAME TO users_v1;
+        ALTER TABLE messages RENAME TO messages_v1;
+        ALTER TABLE events RENAME TO events_v1;
+        """
+    )
+    connection.executescript(schema_sql)
+    connection.execute(
+        """
+        INSERT INTO accounts(source, account_id, display_name, kind, updated_at, raw_json)
+        VALUES('telegram', 'default', 'default', 'telegram', datetime('now'), NULL)
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO chats(source, account_id, chat_id, title, username, kind, updated_at, raw_json)
+        SELECT source, 'default', chat_id, title, username, kind, updated_at, raw_json FROM chats_v1
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO users(source, account_id, user_id, username, display_name, is_bot, updated_at, raw_json)
+        SELECT source, 'default', user_id, username, display_name, is_bot, updated_at, raw_json FROM users_v1
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO messages(
+          source, account_id, chat_id, message_id, topic_id, sender_id, sender_name,
+          sender_username, sent_at, edited_at, ingested_at, deleted_at, text, has_media,
+          media_kind, grouped_id, reply_to_message_id, forward_from_id, forward_from_name,
+          permalink, reactions_json, raw_json, version
+        )
+        SELECT
+          source, 'default', chat_id, message_id, topic_id, sender_id, sender_name,
+          sender_username, sent_at, edited_at, ingested_at, deleted_at, text, has_media,
+          media_kind, grouped_id, reply_to_message_id, forward_from_id, forward_from_name,
+          permalink, reactions_json, raw_json, version
+        FROM messages_v1
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS events (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          source TEXT NOT NULL,
+          account_id TEXT NOT NULL DEFAULT 'default',
+          event_type TEXT NOT NULL,
+          chat_id INTEGER NOT NULL,
+          message_id INTEGER,
+          event_at TEXT NOT NULL,
+          payload_json TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO events(seq, source, account_id, event_type, chat_id, message_id, event_at, payload_json)
+        SELECT seq, source, 'default', event_type, chat_id, message_id, event_at, payload_json FROM events_v1
+        """
+    )
+    connection.executescript(
+        """
+        DROP TABLE chats_v1;
+        DROP TABLE users_v1;
+        DROP TABLE messages_v1;
+        DROP TABLE events_v1;
+        """
+    )
