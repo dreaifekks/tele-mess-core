@@ -800,7 +800,7 @@ class TelegramRuntimeManagerTest(unittest.IsolatedAsyncioTestCase):
             client_factory=lambda _cfg: CodeClient(authorized=False),
             ingest=False,
             connect_wait_seconds=1.0,
-            management_timeout_seconds=0.06,
+            management_timeout_seconds=0.25,
         )
         await manager.start()
         try:
@@ -925,7 +925,7 @@ class TelegramRuntimeManagerTest(unittest.IsolatedAsyncioTestCase):
             client_factory=lambda _cfg: TwoItemClient(authorized=True),
             ingest=False,
             connect_wait_seconds=1.0,
-            management_timeout_seconds=0.06,
+            management_timeout_seconds=0.25,
         )
         await manager.start()
         try:

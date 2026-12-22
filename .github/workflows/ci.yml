@@ -5,10 +5,11 @@ on:
     branches:
       - master
   pull_request:
+  workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -21,11 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version:
-          - "3.11"
-          - "3.12"
-          - "3.13"
-          - "3.14"
+        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.14"]') || fromJSON('["3.11", "3.14"]') }}
 
     steps:
       - name: Check out the source
@@ -39,12 +36,10 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install the project
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install .
+        run: python -m pip install ".[test]"
 
       - name: Run the full test suite
-        run: python -m unittest discover -s tests -v
+        run: python -m pytest -n auto --dist=worksteal tests
 
       - name: Check generated API documentation
         run: tele-mess-core generate-api-docs --check

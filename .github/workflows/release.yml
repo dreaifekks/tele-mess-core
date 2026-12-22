@@ -17,6 +17,9 @@ jobs:
     name: Test and build distributions
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -67,13 +70,106 @@ jobs:
           print(f"release metadata is consistent for {release_tag}")
           PY
 
-      - name: Install project and release tools
+      - name: Check verified CI run for this SHA
+        id: ci-reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install . build twine
+          python - <<'PY'
+          import json
+          import os
+          import time
+          from urllib.request import Request, urlopen
+
+          REQUIRED_JOBS = {"Python 3.11", "Python 3.14"}
+          ACTIVE_STATUSES = {"queued", "in_progress", "waiting", "requested", "pending"}
+          ALLOWED_EVENTS = {"push", "workflow_dispatch"}
+
+          repo = os.environ["REPO"]
+          sha = os.environ["TARGET_SHA"]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def write_reuse(value: bool) -> None:
+              flag = "true" if value else "false"
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  print(f"reuse={flag}", file=output)
+
+          def fetch_json(url: str) -> dict:
+              req = Request(url, headers=headers)
+              with urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def list_matching_runs() -> list[dict]:
+              url = f"https://api.github.com/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&per_page=20"
+              data = fetch_json(url)
+              return [r for r in data.get("workflow_runs", []) if r.get("event") in ALLOWED_EVENTS]
+
+          def run_qualifies(run: dict) -> bool:
+              if run.get("status") != "completed" or run.get("conclusion") != "success":
+                  return False
+              run_id = run["id"]
+              jobs_data = fetch_json(
+                  f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
+              )
+              passed_jobs = {
+                  j.get("name")
+                  for j in jobs_data.get("jobs", [])
+                  if j.get("status") == "completed" and j.get("conclusion") == "success"
+              }
+              return REQUIRED_JOBS.issubset(passed_jobs)
+
+          reused = False
+          try:
+              runs = list_matching_runs()
+              if not runs:
+                  print(f"No push/workflow_dispatch CI runs found yet for {sha}; retrying once in 5s.")
+                  time.sleep(5)
+                  runs = list_matching_runs()
+
+              if any(run_qualifies(r) for r in runs):
+                  print(f"Verified CI run found for {sha}; reusing CI test result.")
+                  reused = True
+              else:
+                  deadline = time.monotonic() + 180
+                  while any(r.get("status") in ACTIVE_STATUSES for r in runs):
+                      if time.monotonic() >= deadline:
+                          print(f"Timed out waiting for active CI runs on {sha}; running tests locally.")
+                          break
+                      time.sleep(10)
+                      runs = list_matching_runs()
+                      if any(run_qualifies(r) for r in runs):
+                          print(f"Active CI run finished green for {sha}; reusing CI test result.")
+                          reused = True
+                          break
+                  if not reused:
+                      print(f"No qualifying green CI run for {sha}; running tests locally.")
+          except Exception as exc:
+              print(f"CI reuse check unavailable ({exc}); falling back to running tests.")
+              reused = False
+
+          write_reuse(reused)
+          PY
+
+      - name: Install project and release tools
+        env:
+          CI_REUSE: ${{ steps.ci-reuse.outputs.reuse }}
+        run: |
+          if [ "$CI_REUSE" = "true" ]; then
+            python -m pip install . build twine
+          else
+            python -m pip install ".[test]" build twine
+          fi
 
       - name: Run the full test suite
-        run: python -m unittest discover -s tests -v
+        if: steps.ci-reuse.outputs.reuse != 'true'
+        run: python -m pytest -n auto --dist=worksteal tests
 
       - name: Check generated API documentation
         run: tele-mess-core generate-api-docs --check

@@ -47,6 +47,12 @@ dependencies = [
   "PyYAML>=6,<7",
 ]
 
+[project.optional-dependencies]
+test = [
+  "pytest>=8,<10",
+  "pytest-xdist>=3.6,<4",
+]
+
 [project.urls]
 Homepage = "https://github.com/dreaifekks/tele-mess-core"
 Documentation = "https://github.com/dreaifekks/tele-mess-core/tree/master/docs"
@@ -63,3 +69,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 tele_mess_core = ["archive/schema.sql", "server/console.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
