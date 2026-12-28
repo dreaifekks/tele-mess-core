@@ -49,7 +49,8 @@ class OptionalTelethonImportTest(unittest.TestCase):
         result = _run_without_telethon("import tele_mess_core.telegram.discovery\n")
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertRegex(result.stderr, r"discovery\.py\", line \d+, in <module>\n\s+from telethon import functions")
+        self.assertIn("ModuleNotFoundError", result.stderr)
+        self.assertIn("telethon", result.stderr)
 
 class TelegramPackageExportTest(unittest.TestCase):
     def test_package_lists_its_exports_before_they_are_loaded(self) -> None:

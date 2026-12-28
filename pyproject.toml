@@ -68,7 +68,7 @@ tele-mess-core = "tele_mess_core.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-tele_mess_core = ["archive/schema.sql", "server/console.html"]
+tele_mess_core = ["archive/schema.sql", "server/console.html", "server/console_preview.js", "server/console_app.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
