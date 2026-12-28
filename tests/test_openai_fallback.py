@@ -88,7 +88,8 @@ class OpenAiFallbackTest(unittest.TestCase):
             body = json.loads(request.data.decode("utf-8"))  # type: ignore[attr-defined]
             self.assertNotIn("text", body)
             self.assertIsInstance(body["input"], str)
-            self.assertIn("Return one JSON value", body["input"])
+            self.assertIn("JSON", body["input"])
+            self.assertIn('"type":"object"', body["input"])
             self.assertIn('"required":["points"]', body["input"])
             self.assertNotIn("/home/user/private", body["input"])
             self.assertNotIn("secret-value", request.full_url)  # type: ignore[attr-defined]

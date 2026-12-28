@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import queue
-import signal
 import subprocess
 import threading
 import time
@@ -11,6 +10,12 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
+
+from tele_mess_core.daily_types import (
+    _close_process_pipes,
+    _close_stream,
+    _terminate_process,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,36 +222,3 @@ def _read_lines(stream: TextIO, output: queue.Queue[str | None]) -> None:
             output.put(line)
     finally:
         output.put(None)
-
-
-def _terminate_process(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
-    try:
-        if os.name == "nt":
-            process.terminate()
-        else:
-            os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=2)
-    except Exception:
-        try:
-            if os.name == "nt":
-                process.kill()
-            else:
-                os.killpg(process.pid, signal.SIGKILL)
-        except Exception:
-            pass
-
-
-def _close_process_pipes(process: subprocess.Popen[str]) -> None:
-    _close_stream(process.stdin)
-    _close_stream(process.stdout)
-
-
-def _close_stream(stream: TextIO | None) -> None:
-    if stream is None:
-        return
-    try:
-        stream.close()
-    except (OSError, ValueError):
-        pass
