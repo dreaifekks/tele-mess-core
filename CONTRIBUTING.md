@@ -6,6 +6,8 @@ Thank you for helping improve `tele-mess-core`.
 
 - Use an issue to discuss a substantial change before investing in a large
   implementation.
+- Check [FOCUS.md](FOCUS.md) and [docs/README.md](docs/README.md) for current
+  priorities and active vs parked specifications.
 - Use [SUPPORT.md](SUPPORT.md) for usage questions.
 - Report vulnerabilities through the private process in
   [SECURITY.md](SECURITY.md), not through a public issue.
@@ -22,13 +24,13 @@ The project requires Python 3.11 or newer.
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -e .
+python -m pip install -e ".[test]"
 ```
 
-Run the test suite:
+Run the full verification gate (privacy, test health, attribution, docs, compile, and tests):
 
 ```bash
-python -m unittest discover -s tests -v
+make check
 ```
 
 ## API Contract Changes

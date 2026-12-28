@@ -98,6 +98,6 @@ Development is organized around three connected tracks:
 ## Contributing
 
 Issues and pull requests are welcome. Start with
-[CONTRIBUTING.md](CONTRIBUTING.md), avoid including real Telegram data or
-credentials in reports, and use [SECURITY.md](SECURITY.md) for sensitive
+[CONTRIBUTING.md](../../CONTRIBUTING.md), avoid including real Telegram data or
+credentials in reports, and use [SECURITY.md](../../SECURITY.md) for sensitive
 findings.

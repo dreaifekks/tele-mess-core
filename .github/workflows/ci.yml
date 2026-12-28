@@ -15,8 +15,95 @@ permissions:
   contents: read
 
 jobs:
+  hygiene:
+    name: Privacy & Test Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.changes.outputs.docs_only }}
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'pull_request' && !startsWith(github.ref, 'refs/pull/') && format('refs/pull/{0}/head', github.event.pull_request.number) || '' }}
+          fetch-depth: 0
+
+      - name: Run privacy hygiene check
+        run: make check-privacy
+
+      - name: Run test health & ratchet check
+        run: make check-test-health
+
+      - name: Resolve incoming commit range
+        id: range
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          if [[ -z "${BASE_SHA}" || "${BASE_SHA}" =~ ^0+$ ]]; then
+            exit 0
+          fi
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${BASE_SHA}" 2>/dev/null || true
+          fi
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            if [[ -n "${PR_NUMBER}" ]]; then
+              git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head" 2>/dev/null || true
+            fi
+            git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${HEAD_SHA}" 2>/dev/null || true
+          fi
+          if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "base=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+            echo "head=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check incoming commit attribution
+        if: steps.range.outputs.ready == 'true'
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+          TIP: ${{ steps.range.outputs.head }}
+        run: make check-attribution BASE="${BASE}" TIP="${TIP}"
+
+      - name: Check for documentation-only changes
+        id: changes
+        if: steps.range.outputs.ready == 'true' && !(github.event_name == 'push' && github.event.forced)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ steps.range.outputs.base }}
+          HEAD_SHA: ${{ steps.range.outputs.head }}
+        shell: bash
+        run: |
+          head_msg="$(git log -1 --format=%B "${HEAD_SHA}")"
+          if [[ "${head_msg}" == *"[ci]"* || "${head_msg}" == *"[test]"* || "${head_msg}" == *"[verify]"* ]]; then
+            exit 0
+          fi
+
+          changed="$RUNNER_TEMP/changed-files"
+          diff_range="$BASE_SHA...$HEAD_SHA"
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            diff_range="$BASE_SHA..$HEAD_SHA"
+          fi
+          git diff --name-only --no-renames -z "$diff_range" > "$changed"
+          [[ -s "$changed" ]] || exit 0
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              docs/openapi.json|docs/api.md|docs/api-agent.md)
+                exit 0
+                ;;
+            esac
+            [[ "$path" =~ ^docs/.*\.md$|^[^/]+\.md$|^.+/(AGENTS|CLAUDE|AGENT)\.md$ ]] || exit 0
+          done < "$changed"
+
+          echo "docs_only=true" >> "$GITHUB_OUTPUT"
+
   test:
     name: Python ${{ matrix.python-version }}
+    needs: hygiene
+    if: needs.hygiene.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:

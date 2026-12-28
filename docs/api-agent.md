@@ -14,7 +14,7 @@ This file is generated from `tele_mess_core.server.contracts` for quick agent lo
 - When changing an API handler, update the contract and regenerate docs in the same change.
 - Do not read or commit local secrets such as `config.yml`, Telegram `.session` files, SQLite archives, media files, tokens, phone numbers, login codes, or 2FA passwords unless the user explicitly asks and the data is needed.
 - Token-protected endpoints accept `Authorization: Bearer <token>` or `X-Api-Token: <token>`.
-- `POST /mcp` is the read-only MCP endpoint; it also accepts `server.mcp_token`, which no other endpoint accepts. Tools live in `server/mcp.py` and are documented in `docs/mcp.md`.
+- `POST /mcp` is the read-only MCP endpoint; it also accepts `server.mcp_token`, which no other endpoint accepts. Tools live in `server/mcp.py` and are documented in `docs/active/mcp.md`.
 
 ## Write Endpoints
 
@@ -51,5 +51,5 @@ This file is generated from `tele_mess_core.server.contracts` for quick agent lo
 
 ```bash
 tele-mess-core generate-api-docs --check
-python -m unittest discover -s tests -v
+make test
 ```

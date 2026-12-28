@@ -2,7 +2,7 @@
 
 ## Usage Questions
 
-Start with the [README](README.md) and the guides in [`docs/`](docs/). If the
+Start with the [README](README.md) and the [documentation index](docs/README.md). If the
 documentation does not answer the question, open a
 [GitHub issue](https://github.com/dreaifekks/tele-mess-core/issues/new/choose)
 using the question template.

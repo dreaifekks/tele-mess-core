@@ -138,9 +138,9 @@ uvx tele-mess-core --workspace "$tele_mess_workspace" run-local
 `run-local` never opens a browser automatically and does not open an HTTP
 listener unless `--web` is supplied. A standalone Linux deployment normally
 uses `run-server` plus a supervised service. See the
-[local-mode guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/local-mode.md)
+[local-mode guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/local-mode.md)
 and
-[server-mode guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/server-mode.md)
+[server-mode guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/server-mode.md)
 before using production data. After creating the configuration, use
 `uvx tele-mess-core --workspace "$tele_mess_workspace" paths` to inspect all
 resolved non-secret paths without opening the database.
@@ -158,7 +158,7 @@ The Python package does not install the Codex CLI. To enable daily AI analysis:
 4. Review the AI data boundary in
    [SECURITY.md](https://github.com/dreaifekks/tele-mess-core/blob/master/SECURITY.md)
    and the complete command template in the
-   [daily-packaging guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/daily-packaging.md).
+   [daily-packaging guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/daily-packaging.md).
 
 The default template expects Codex support for `--output-last-message`,
 `--output-schema`, `--image`, `--ephemeral`, `--sandbox read-only`, and
@@ -169,17 +169,21 @@ the data-transfer policy are not acceptable.
 
 ## Documentation
 
+Start with [FOCUS.md](https://github.com/dreaifekks/tele-mess-core/blob/master/FOCUS.md) for current priorities and [docs/README.md](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/README.md) for the full documentation index.
+
 | Guide | Purpose |
 | --- | --- |
-| [Local mode](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/local-mode.md) | Workspace discovery, macOS behavior, and local runtime boundaries |
-| [Server mode](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/server-mode.md) | Long-running Linux deployment, auth, and client sync |
-| [Daily packaging](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/daily-packaging.md) | Codex analysis, message points, durable jobs, and delivery |
-| [MCP server](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/mcp.md) | Read-only tools for AI agents, the MCP-only token, and client setup |
+| [Active focus](https://github.com/dreaifekks/tele-mess-core/blob/master/FOCUS.md) | Current `Now / Keep / Parked` priorities and conflict precedence |
+| [Docs index](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/README.md) | Active guides, generated API docs, parked reserves, and archive |
+| [Local mode](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/local-mode.md) | Workspace discovery, macOS behavior, and local runtime boundaries |
+| [Server mode](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/server-mode.md) | Long-running Linux deployment, auth, and client sync |
+| [Daily packaging](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/daily-packaging.md) | Codex analysis, message points, durable jobs, and delivery |
+| [MCP server](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/mcp.md) | Read-only tools for AI agents, the MCP-only token, and client setup |
 | [API reference](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/api.md) | Generated sync and management endpoint documentation |
 | [OpenAPI](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/openapi.json) | Machine-readable API contract |
-| [Product direction](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/product-direction.md) | Product boundaries and current priorities |
-| [Roadmap](https://github.com/dreaifekks/tele-mess-core/blob/master/ROADMAP.md) | Near-term reliability, security, onboarding, and community work |
-| [Release guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/releasing.md) | Tag validation and PyPI Trusted Publishing |
+| [Product direction](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/product-direction.md) | Product boundaries and current priorities |
+| [Roadmap archive](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/archive/roadmap-v0.3.md) | Archived v0.3 reliability, security, onboarding, and community roadmap |
+| [Release guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/releasing.md) | Tag validation and PyPI Trusted Publishing |
 
 ## Current capabilities
 
@@ -227,9 +231,9 @@ tele-mess-core run-server --config config.yml
 If no authorized Telegram session exists, use the built-in console while
 `run-server` is active to request a login code and submit code/2FA credentials.
 See the
-[server-mode guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/server-mode.md)
+[server-mode guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/server-mode.md)
 for the always-on deployment shape and client sync contract. See the
-[daily-packaging guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/daily-packaging.md)
+[daily-packaging guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/daily-packaging.md)
 for the daily packaging, scheduling, and staged AI analysis workflow.
 
 ## macOS Local Mode
@@ -260,7 +264,7 @@ tele-mess-core run-local --web
 
 This enables the existing API and `/console`; it never opens a browser
 automatically. See the
-[local-mode guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/local-mode.md)
+[local-mode guide](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/local-mode.md)
 for precedence, path semantics, first-login limitations, and configuration
 examples.
 
@@ -386,7 +390,7 @@ claude mcp add --transport http tele-mess-core http://127.0.0.1:8765/mcp \
   --header "Authorization: Bearer ${TELE_MESS_MCP_TOKEN}"
 ```
 
-See [docs/mcp.md](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/mcp.md)
+See [docs/active/mcp.md](https://github.com/dreaifekks/tele-mess-core/blob/master/docs/active/mcp.md)
 for the tool list, search behavior, and Codex and generic client configuration.
 
 ## Media Backup Semantics
