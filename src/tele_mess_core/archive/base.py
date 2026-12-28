@@ -54,6 +54,9 @@ from tele_mess_core.models import (
 from tele_mess_core.archive.migrations import (
     LAST_EVENT_SEQ_META,
     V23_DEFAULT_BATCH_SIZE,
+    _column_exists,
+    _ensure_column,
+    _table_exists,
     apply_migrations,
     ensure_legacy_pre_v22_schema,
     migrate_legacy_v1_to_v2,
@@ -517,21 +520,13 @@ class ArchiveBaseMixin:
         )
 
     def _has_table(self, name: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            (name,),
-        ).fetchone()
-        return row is not None
+        return _table_exists(self._conn, name)
 
     def _has_column(self, table: str, column: str) -> bool:
-        if not self._has_table(table):
-            return False
-        rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
-        return any(row["name"] == column for row in rows)
+        return _column_exists(self._conn, table, column)
 
     def _ensure_column(self, table: str, column: str, definition: str) -> None:
-        if self._has_table(table) and not self._has_column(table, column):
-            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        _ensure_column(self._conn, table, column, definition)
 
     @staticmethod
     def _target_schema_version() -> int:

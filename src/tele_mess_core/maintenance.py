@@ -17,12 +17,19 @@ from tele_mess_core.archive import ArchiveStore
 from tele_mess_core.archive.store import _parse_pending_paths, collect_package_json_media_refs
 from tele_mess_core.config import app_workspace_dir
 from tele_mess_core.models import utc_now_iso
+from tele_mess_core.maintenance_systemd import (
+    RAW_JSON_CLEANUP_SYSTEMD_BASENAME,
+    _raw_json_cleanup_service,
+    _raw_json_cleanup_timer,
+    _systemd_user_dir,
+    install_raw_json_cleanup_timer,
+    remove_raw_json_cleanup_timer,
+)
 
 if TYPE_CHECKING:
     from tele_mess_core.config import AppConfig
 
 
-RAW_JSON_CLEANUP_SYSTEMD_BASENAME = "tele-mess-core-raw-json-cleanup"
 RAW_JSON_CLEANUP_BATCH_SIZE = 10_000
 DAILY_PACKAGES_DEFAULT_RETENTION_DAYS = 14
 OPERATION_EVENTS_DEFAULT_RETENTION_DAYS = 30
@@ -1094,120 +1101,3 @@ def _dedup_referenced_media_hardlinks_streaming(
         "reclaimable_logical_bytes": reclaimable_logical_bytes,
         "reclaimable_allocated_bytes": reclaimable_allocated_bytes,
     }
-
-
-def install_raw_json_cleanup_timer(
-    config: "AppConfig",
-    *,
-    retention_days: int | None = None,
-    on_calendar: str = "weekly",
-    cli_path: str | None = None,
-    vacuum: bool = False,
-    activate: bool = False,
-) -> dict[str, Any]:
-    if config.config_path is None:
-        return {"installed": False, "last_installed_at": None, "last_error": "config_path is required"}
-    systemd_dir = _systemd_user_dir(config)
-    try:
-        systemd_dir.mkdir(parents=True, exist_ok=True)
-        service_path = systemd_dir / f"{RAW_JSON_CLEANUP_SYSTEMD_BASENAME}.service"
-        timer_path = systemd_dir / f"{RAW_JSON_CLEANUP_SYSTEMD_BASENAME}.timer"
-        service_path.write_text(
-            _raw_json_cleanup_service(config, retention_days=retention_days, cli_path=cli_path, vacuum=vacuum),
-            encoding="utf-8",
-        )
-        timer_path.write_text(_raw_json_cleanup_timer(on_calendar=on_calendar), encoding="utf-8")
-        if activate:
-            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, capture_output=True, text=True)
-            subprocess.run(
-                ["systemctl", "--user", "enable", "--now", f"{RAW_JSON_CLEANUP_SYSTEMD_BASENAME}.timer"],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        return {
-            "installed": True,
-            "activated": activate,
-            "service_path": str(service_path),
-            "timer_path": str(timer_path),
-            "last_installed_at": utc_now_iso(),
-            "last_error": None,
-        }
-    except Exception as exc:
-        return {"installed": False, "activated": False, "last_installed_at": None, "last_error": str(exc)}
-
-
-def remove_raw_json_cleanup_timer(config: "AppConfig", *, activate: bool = False) -> dict[str, Any]:
-    systemd_dir = _systemd_user_dir(config)
-    service_path = systemd_dir / f"{RAW_JSON_CLEANUP_SYSTEMD_BASENAME}.service"
-    timer_path = systemd_dir / f"{RAW_JSON_CLEANUP_SYSTEMD_BASENAME}.timer"
-    try:
-        if activate:
-            subprocess.run(["systemctl", "--user", "disable", "--now", f"{RAW_JSON_CLEANUP_SYSTEMD_BASENAME}.timer"], check=False, capture_output=True, text=True)
-        for path in (service_path, timer_path):
-            if path.exists():
-                path.unlink()
-        if activate:
-            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, capture_output=True, text=True)
-        return {
-            "removed": True,
-            "activated": activate,
-            "service_path": str(service_path),
-            "timer_path": str(timer_path),
-            "last_error": None,
-        }
-    except Exception as exc:
-        return {"removed": False, "activated": activate, "last_error": str(exc)}
-
-
-def _systemd_user_dir(config: "AppConfig") -> Path:
-    return config.daily.systemd_user_dir or (Path.home() / ".config" / "systemd" / "user")
-
-
-def _raw_json_cleanup_service(config: "AppConfig", *, retention_days: int | None, cli_path: str | None, vacuum: bool) -> str:
-    config_path = str(config.config_path)
-    command = [
-        "/usr/bin/env",
-        cli_path or config.daily.cli_path,
-        "--workspace",
-        str(app_workspace_dir(config)),
-        "--config",
-        config_path,
-        "cleanup-raw-json",
-    ]
-    if retention_days is not None:
-        command.extend(["--retention-days", str(retention_days)])
-    if vacuum:
-        command.append("--vacuum")
-    exec_start = shlex.join(command)
-    return "\n".join(
-        [
-            "[Unit]",
-            "Description=tele-mess-core raw JSON cleanup",
-            "",
-            "[Service]",
-            "Type=oneshot",
-            f"WorkingDirectory={shlex.quote(str(app_workspace_dir(config)))}",
-            "Environment=PYTHONUNBUFFERED=1",
-            f"ExecStart={exec_start}",
-            "",
-        ]
-    )
-
-
-def _raw_json_cleanup_timer(*, on_calendar: str) -> str:
-    return "\n".join(
-        [
-            "[Unit]",
-            "Description=Run tele-mess-core raw JSON cleanup",
-            "",
-            "[Timer]",
-            f"OnCalendar={on_calendar}",
-            "Persistent=true",
-            f"Unit={RAW_JSON_CLEANUP_SYSTEMD_BASENAME}.service",
-            "",
-            "[Install]",
-            "WantedBy=timers.target",
-            "",
-        ]
-    )
