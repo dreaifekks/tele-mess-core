@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone as dt_timezone
+import os
+from pathlib import Path
 import sqlite3
 from typing import (
     Any,
@@ -403,11 +405,81 @@ class MediaQueueJobsMixin:
         return (job_id, 0) if pending_path is not None else None
 
     def _media_file_path_referenced_unlocked(self, file_path: str) -> bool:
+        if not file_path:
+            return False
+        expanded = Path(file_path).expanduser()
+        resolved = expanded.resolve()
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def _add(candidate: str) -> None:
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                candidates.append(candidate)
+
+        _add(file_path)
+        _add(str(expanded))
+        _add(str(resolved))
+
+        if not self._is_memory:
+            db_parent_raw = self.database_path.expanduser().parent
+            db_parent_abs = Path(os.path.abspath(str(db_parent_raw)))
+            db_parent_resolved = self.database_path.expanduser().resolve().parent
+            try:
+                rel_to_db = resolved.relative_to(db_parent_resolved)
+            except ValueError:
+                rel_to_db = None
+            if rel_to_db is not None:
+                for base in (db_parent_raw, db_parent_abs, db_parent_resolved):
+                    _add(str(base / rel_to_db))
+
+            media_raw = db_parent_raw / "media"
+            media_abs = db_parent_abs / "media"
+            media_under_resolved = db_parent_resolved / "media"
+            for resolved_media_root in dict.fromkeys(
+                (media_raw.resolve(), media_under_resolved.resolve())
+            ):
+                try:
+                    rel_to_media = resolved.relative_to(resolved_media_root)
+                except ValueError:
+                    continue
+                for base in (media_raw, media_abs, media_under_resolved):
+                    _add(str(base / rel_to_media))
+
+        placeholders = ", ".join("?" for _ in candidates)
         row = self._conn.execute(
-            "SELECT 1 FROM media_files WHERE file_path = ? LIMIT 1",
-            (file_path,),
+            f"SELECT 1 FROM media_files WHERE file_path IN ({placeholders}) LIMIT 1",
+            tuple(candidates),
         ).fetchone()
-        return row is not None
+        if row is not None:
+            return True
+
+        if resolved.name:
+            escaped_name = (
+                resolved.name.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            rows = self._conn.execute(
+                """
+                SELECT file_path
+                FROM media_files
+                WHERE file_path LIKE ? ESCAPE '\\'
+                   OR file_path LIKE ? ESCAPE '\\'
+                   OR file_path LIKE ? ESCAPE '\\'
+                """,
+                (escaped_name, f"%/{escaped_name}", f"%\\\\{escaped_name}"),
+            ).fetchall()
+            for candidate_row in rows:
+                stored_path = candidate_row[0]
+                if not stored_path:
+                    continue
+                try:
+                    if Path(str(stored_path)).expanduser().resolve() == resolved:
+                        return True
+                except (OSError, RuntimeError):
+                    continue
+        return False
 
     def _enqueue_media_download_job_unlocked(
         self,

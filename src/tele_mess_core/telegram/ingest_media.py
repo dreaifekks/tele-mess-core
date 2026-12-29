@@ -13,17 +13,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tele_mess_core.models import MediaFileRecord, SOURCE_TELEGRAM, utc_now_iso
+from tele_mess_core.telegram.ingest_backfill import _coerce_messages, _seconds_until_iso
 from tele_mess_core.telegram.runtime import classify_telegram_exception
-
-
-def _coerce_messages(*args: Any, **kwargs: Any) -> Any:
-    from tele_mess_core.telegram.ingest_backfill import _coerce_messages as _impl
-    return _impl(*args, **kwargs)
-
-
-def _seconds_until_iso(*args: Any, **kwargs: Any) -> Any:
-    from tele_mess_core.telegram.ingest_backfill import _seconds_until_iso as _impl
-    return _impl(*args, **kwargs)
 
 
 def _message_media_is_sticker_like(*args: Any, **kwargs: Any) -> Any:
@@ -601,8 +592,7 @@ class _TelegramIngestMediaMixin:
                     raw_json=json.dumps({"downloaded": str(planned_final_path)}, ensure_ascii=False),
                 )
                 planned_final_path.parent.mkdir(parents=True, exist_ok=True)
-                import tele_mess_core.telegram.ingest as _ingest_mod
-                _ingest_mod.os.replace(staged_path, planned_final_path)
+                os.replace(staged_path, planned_final_path)
                 return media_record
 
             def _rollback_media(media_record: MediaFileRecord) -> None:

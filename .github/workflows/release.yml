@@ -171,6 +171,12 @@ jobs:
         if: steps.ci-reuse.outputs.reuse != 'true'
         run: python -m pytest -n auto --dist=worksteal tests
 
+      - name: Run privacy hygiene check
+        run: make check-privacy
+
+      - name: Run test health & ratchet check
+        run: make check-test-health
+
       - name: Check generated API documentation
         run: tele-mess-core generate-api-docs --check
 

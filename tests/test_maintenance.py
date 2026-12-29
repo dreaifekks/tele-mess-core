@@ -52,8 +52,8 @@ daily:
                 if line.startswith("ExecStart=")
             )
             command = shlex.split(exec_start)
-            self.assertEqual(command[command.index("--workspace") + 1], str(workspace))
-            self.assertEqual(command[command.index("--config") + 1], str(config_path))
+            self.assertEqual(command[command.index("--workspace") + 1], str(workspace.resolve()))
+            self.assertEqual(command[command.index("--config") + 1], str(config_path.resolve()))
             self.assertIn("OnCalendar=weekly", timer.read_text(encoding="utf-8"))
 
     def test_systemctl_calls_pass_bounded_timeout(self) -> None:

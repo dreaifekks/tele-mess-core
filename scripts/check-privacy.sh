@@ -71,12 +71,19 @@ def is_allowed_ts_net(domain: str) -> bool:
 
 def check_prohibited_path(scope: str, rel: str, violations: list[str]) -> bool:
     norm = rel.replace("\\", "/")
-    base = os.path.basename(norm).lower()
-    if norm not in ALLOWED_CONFIG_PATHS and base in ("config.yml", "config.yaml", ".env"):
+    parts = [p.lower() for p in norm.split("/")]
+    base = parts[-1] if parts else ""
+    if ".secrets" in parts[:-1]:
+        violations.append(f"[prohibited-secret-file] {scope}:{rel}: files under .secrets/ must not be committed")
+        return True
+    if norm not in ALLOWED_CONFIG_PATHS and (
+        base in ("config.yml", "config.yaml", "tele_mess_core.yml", "tele_mess_core.yaml", ".env")
+        or (base.startswith(".env.") and not base.endswith(".example"))
+    ):
         violations.append(f"[prohibited-config-file] {scope}:{rel}: runtime config/env file must not be committed")
         return True
-    if RE_PROHIBITED_ARTIFACT.search(base):
-        violations.append(f"[prohibited-runtime-artifact] {scope}:{rel}: session or SQLite database file must not be committed")
+    if RE_PROHIBITED_ARTIFACT.search(base) or base.endswith(".log"):
+        violations.append(f"[prohibited-runtime-artifact] {scope}:{rel}: session, log, or SQLite database file must not be committed")
         return True
     return False
 

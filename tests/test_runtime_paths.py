@@ -60,7 +60,7 @@ class RuntimePathsTest(unittest.TestCase):
         self.assertEqual(selection.config_source, "environment")
 
     def test_xdg_default_is_supported_outside_macos(self) -> None:
-        expected = Path("/tmp/xdg-data") / "tele-mess-core"
+        expected = (Path("/tmp/xdg-data") / "tele-mess-core").resolve()
         self.assertEqual(
             default_local_workspace(
                 environ={"XDG_DATA_HOME": "/tmp/xdg-data"},

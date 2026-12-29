@@ -26,7 +26,6 @@ if TYPE_CHECKING:
 
 
 from tele_mess_core.server.api import (
-    ApiError as _api_error,
     _account_config,
     _find_account,
     _find_origin,

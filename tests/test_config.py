@@ -32,12 +32,13 @@ daily:
             )
 
             config = load_config(config_path, workspace_dir=workspace)
+            resolved_workspace = workspace.resolve()
 
-        self.assertEqual(config.workspace_dir, workspace.resolve())
-        self.assertEqual(config.storage.data_dir, workspace / "state")
-        self.assertEqual(config.storage.database, workspace / "state" / "archive.db")
-        self.assertEqual(config.telegram.accounts[0].session_dir, workspace / "state" / "sessions")
-        self.assertEqual(config.daily.ai.work_dir, workspace / "ai-work")
+        self.assertEqual(config.workspace_dir, resolved_workspace)
+        self.assertEqual(config.storage.data_dir, resolved_workspace / "state")
+        self.assertEqual(config.storage.database, resolved_workspace / "state" / "archive.db")
+        self.assertEqual(config.telegram.accounts[0].session_dir, resolved_workspace / "state" / "sessions")
+        self.assertEqual(config.daily.ai.work_dir, resolved_workspace / "ai-work")
 
     def test_custom_data_dir_does_not_change_legacy_database_or_session_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -55,10 +56,11 @@ telegram:
             )
 
             config = load_config(config_path)
+            resolved_root = root.resolve()
 
-        self.assertEqual(config.storage.data_dir, root / "custom-data")
-        self.assertEqual(config.storage.database, root / "data" / "archive.db")
-        self.assertEqual(config.telegram.accounts[0].session_dir, root / "data" / "sessions")
+        self.assertEqual(config.storage.data_dir, resolved_root / "custom-data")
+        self.assertEqual(config.storage.database, resolved_root / "data" / "archive.db")
+        self.assertEqual(config.telegram.accounts[0].session_dir, resolved_root / "data" / "sessions")
 
     def test_telegram_chats_are_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -161,9 +163,10 @@ daily:
             )
 
             config = load_config(config_path)
+            resolved_tmp = Path(tmp).resolve()
 
-        self.assertEqual(config.daily.output_dir, Path(tmp) / "daily-output")
-        self.assertEqual(config.daily.systemd_user_dir, Path(tmp) / "systemd-user")
+        self.assertEqual(config.daily.output_dir, resolved_tmp / "daily-output")
+        self.assertEqual(config.daily.systemd_user_dir, resolved_tmp / "systemd-user")
         self.assertEqual(config.daily.cli_path, "./bin/tele-mess-core")
         self.assertEqual(config.daily.ai.provider, "disabled")
         self.assertEqual(config.daily.ai.model, "gpt-5.6-terra")
@@ -234,6 +237,7 @@ daily:
             )
 
             config = load_config(config_path)
+            resolved_key_path = key_path.resolve()
 
         fallback = config.daily.ai.fallback
         self.assertTrue(fallback.enabled)
@@ -241,7 +245,7 @@ daily:
         self.assertEqual(fallback.trigger, "usage-limit")
         self.assertEqual(fallback.base_url, "https://gateway.example/v1")
         self.assertEqual(fallback.model, "deepseek-v4-flash")
-        self.assertEqual(fallback.api_key_file, key_path)
+        self.assertEqual(fallback.api_key_file, resolved_key_path)
         self.assertEqual(fallback.retry_delay_seconds, 1200)
         self.assertEqual(fallback.max_retries, 1)
         self.assertTrue(fallback.supports_images)

@@ -59,6 +59,9 @@ jobs:
             echo "ready=true" >> "$GITHUB_OUTPUT"
             echo "base=${BASE_SHA}" >> "$GITHUB_OUTPUT"
             echo "head=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Failed to resolve incoming commit range BASE_SHA=${BASE_SHA} HEAD_SHA=${HEAD_SHA}" >&2
+            exit 1
           fi
 
       - name: Check incoming commit attribution

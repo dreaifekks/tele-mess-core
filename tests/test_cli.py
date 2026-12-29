@@ -38,10 +38,11 @@ logging:
                 code = main(["paths", "--workspace", str(root)])
 
             payload = json.loads(stdout.getvalue())
+            resolved_root = root.resolve()
             self.assertEqual(code, 0)
-            self.assertEqual(payload["workspace_dir"], str(root.resolve()))
-            self.assertEqual(payload["database"], str(root / "state" / "archive.db"))
-            self.assertEqual(payload["session_dirs"]["default"], str(root / "state" / "sessions"))
+            self.assertEqual(payload["workspace_dir"], str(resolved_root))
+            self.assertEqual(payload["database"], str(resolved_root / "state" / "archive.db"))
+            self.assertEqual(payload["session_dirs"]["default"], str(resolved_root / "state" / "sessions"))
             self.assertFalse(payload["local_web_default"])
             self.assertFalse((root / "state" / "archive.db").exists())
 

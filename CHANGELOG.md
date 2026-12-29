@@ -7,7 +7,7 @@ validation rules.
 
 ## Unreleased
 
-## 0.3.7 - 2026-12-21
+## 0.3.7 - 2026-12-29
 
 - Consolidated sync cursors onto `messages` (`event_seq`, `last_event_type`,
   `last_event_at`, `is_imported`) with `meta.last_event_seq` monotonic sequence
@@ -31,6 +31,13 @@ validation rules.
 - Modularized `tele_mess_core.archive` into cohesive domain modules (`base`,
   `accounts_origins`, `messages_sync`, `media_queue`, `media_cleanup`,
   `daily_store`, `compaction`) behind the `ArchiveStore` facade.
+- Modularized `daily`, `telegram`, and `server` components, added offline
+  `/console?preview=1` console preview mode with sanitized fixtures and query
+  filters, hardened timed-out subprocess pipe reaping, and protected
+  symlink-aliased media paths during concurrent `cleanup-media` sweeps.
+- Added `FOCUS.md`, domain `AGENTS.md` steering docs, and `docs/` lifecycle
+  tiers alongside zero-exemption privacy, attribution, and test-health ratchets
+  enforced across CI and release workflows.
 
 ## 0.3.6 - 2026-11-21
 

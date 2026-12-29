@@ -1385,20 +1385,19 @@ class SyncApiTest(unittest.TestCase):
         self.assertEqual(account.api_id, 12345)
         self.assertEqual(account.api_hash, "hash")
         self.assertEqual(account.session_name, "second-main")
-        self.assertEqual(account.session_dir, Path(self.tmp.name) / "managed-sessions")
+        self.assertEqual(account.session_dir, Path(self.tmp.name).resolve() / "managed-sessions")
 
 
     def test_console_assembles_preview_mode_and_token_copy(self) -> None:
         import re
         import shutil
         import subprocess
-        from tele_mess_core.server.contracts import SCHEMAS, validate_schema_value
+        from tele_mess_core.server.contracts import SCHEMAS, api_manifest, validate_schema_value
 
         html = self.request_text_no_auth("/console?preview=1")
         for needle, absent in (
             ("/*__CONSOLE_PREVIEW_JS__*/", True), ("/*__CONSOLE_APP_JS__*/", True),
-            ("then click Save", True), ("__TELE_MESS_PREVIEW__", False),
-            ("Preview mode (sanitized offline fixtures)", False), ("Use for this tab", False),
+            ("__TELE_MESS_PREVIEW__", False), ("Preview mode (sanitized offline fixtures)", False),
         ):
             (self.assertNotIn if absent else self.assertIn)(needle, html)
         match = re.search(r"<script>(.*)</script>", html, re.S)
@@ -1406,7 +1405,7 @@ class SyncApiTest(unittest.TestCase):
         assembled_js = match.group(1)
         node_bin = shutil.which("node") or str(Path.home() / ".local" / "node22" / "bin" / "node")
         if not Path(node_bin).exists():
-            return
+            self.skipTest("node is required for console preview runtime verification")
         get_routes = [
             ("/manage/api-manifest", "ApiManifest"), ("/sync/state", "StateResponse"),
             ("/manage/accounts", "AccountListResponse"), ("/manage/origins", "OriginListResponse"),
@@ -1423,17 +1422,30 @@ const fail = (m) => {{ throw new Error(m); }};
 const failStorage = new Proxy({{}}, {{ get() {{ fail("storage must not be accessed in preview mode"); }} }});
 const makeEl = () => ({{ value: "", innerHTML: "", textContent: "", className: "", disabled: false, checked: false, dataset: {{}}, style: {{}}, classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }}, addEventListener() {{}}, appendChild() {{}}, prepend() {{}}, setAttribute() {{}}, closest() {{ return null; }}, querySelector() {{ return makeEl(); }}, querySelectorAll() {{ return []; }} }});
 const els = new Map();
-const getEl = (id) => {{ if (!els.has(id)) els.set(id, makeEl()); return els.get(id); }};
+const getEl = (id) => {{ if (!els.has(id)) {{ const el = makeEl(); if (id.endsWith("-form")) Object.assign(el, {{ enabled: {{ checked: false }}, time_of_day: {{ value: "" }}, timezone: {{ value: "" }}, scope: {{ value: "" }}, activate_systemd: {{ checked: false }}, account_id: {{ value: "" }}, origin_id: {{ value: "" }}, topic_id: {{ value: "" }} }}); els.set(id, el); }} return els.get(id); }};
 global.document = {{ getElementById: getEl, querySelector: () => makeEl(), querySelectorAll: () => [], createElement: () => makeEl(), addEventListener() {{}}, body: makeEl() }};
-global.window = {{ location: {{ search: "?preview=1", origin: "http://127.0.0.1:8765" }}, localStorage: failStorage, sessionStorage: failStorage, addEventListener() {{}}, setInterval() {{ fail("polling forbidden in preview"); }}, clearInterval() {{}} }};
+global.requestAnimationFrame = (cb) => cb();
+global.window = {{ location: {{ search: "?preview=1", origin: "http://127.0.0.1:8765" }}, localStorage: failStorage, sessionStorage: failStorage, addEventListener() {{}}, setInterval() {{ fail("polling forbidden in preview"); }}, clearInterval() {{}}, requestAnimationFrame: global.requestAnimationFrame, matchMedia: () => ({{ matches: false }}) }};
 global.localStorage = failStorage; global.sessionStorage = failStorage;
 global.fetch = () => fail("network fetch forbidden in preview");
 {assembled_js}
 (async () => {{
   const preview = global.window.__TELE_MESS_PREVIEW__;
   if (!preview || !preview.enabled) fail("preview not enabled");
+  await new Promise((r) => setTimeout(r, 20));
+  const status = getEl("status").textContent;
+  const originsHtml = getEl("origins-body").innerHTML;
   const results = {{}};
   for (const r of {json.dumps([r for r, _ in get_routes])}) results[r] = await preview.api(r);
+  const filters = {{
+    originsEmpty: (await preview.api("/manage/origins?account_id=acct-research")).items,
+    originsPrimary: (await preview.api("/manage/origins?account_id=acct-primary")).items,
+    policiesEmpty: (await preview.api("/manage/backup-policies?account_id=acct-research")).items,
+    pointsEmptyQ: (await preview.api("/manage/daily-message-points?q=nonexistent")).items,
+    pointsEmptyTag: (await preview.api("/manage/daily-message-points?tag=other")).items,
+    pointsHighImp: (await preview.api("/manage/daily-message-points?importance_min=5")).items,
+    pointsMatch: (await preview.api("/manage/daily-message-points?date=2026-12-27&tag=engineering&importance_min=4&origin_important=true&account_id=acct-primary&q=mcp&limit=1")).items,
+  }};
   let unknownGetErr = "", unsupportedWriteErr = "";
   try {{ await preview.api("/manage/nonexistent"); }} catch (e) {{ unknownGetErr = String(e); }}
   try {{ await preview.api("/manage/accounts/auth/request-code", {{ method: "POST", body: "{{}}" }}); }} catch (e) {{ unsupportedWriteErr = String(e); }}
@@ -1443,14 +1455,23 @@ global.fetch = () => fail("network fetch forbidden in preview");
   const patchDel = await preview.api("/manage/daily-summary-records", {{ method: "PATCH", body: JSON.stringify({{ summary_ids: ["rec-preview-1"], deleted: true }}) }});
   const patchRes = await preview.api("/manage/daily-summary-records", {{ method: "PATCH", body: JSON.stringify({{ summary_ids: ["rec-preview-1"], deleted: false }}) }});
   const delRec = await preview.api("/manage/daily-summary-records", {{ method: "DELETE", body: JSON.stringify({{ summary_ids: ["rec-preview-1"] }}) }});
-  await new Promise((r) => setTimeout(r, 20));
-  console.log(JSON.stringify({{ results, unknownGetErr, unsupportedWriteErr, delPol, clearedOrigin, patchDel, patchRes, delRec, tokenDisabled: getEl("token").disabled }}));
+  console.log(JSON.stringify({{ status, originsHtml, results, filters, unknownGetErr, unsupportedWriteErr, delPol, clearedOrigin, patchDel, patchRes, delRec, tokenDisabled: getEl("token").disabled }}));
 }})().catch((err) => {{ console.error(err); process.exit(1); }});
 """
         proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=True, timeout=15)
         out = json.loads(proc.stdout)
         for route, schema_name in get_routes:
             validate_schema_value(out["results"][route], SCHEMAS[schema_name], route)
+        self.assertEqual(out["status"], "Loaded")
+        self.assertIn("Engineering Announcements", out["originsHtml"])
+        self.assertEqual(out["results"]["/manage/api-manifest"]["agent_doc"], api_manifest()["agent_doc"])
+        self.assertEqual(out["filters"]["originsEmpty"], [])
+        self.assertEqual(len(out["filters"]["originsPrimary"]), 2)
+        self.assertEqual(out["filters"]["policiesEmpty"], [])
+        self.assertEqual(out["filters"]["pointsEmptyQ"], [])
+        self.assertEqual(out["filters"]["pointsEmptyTag"], [])
+        self.assertEqual(out["filters"]["pointsHighImp"], [])
+        self.assertEqual(len(out["filters"]["pointsMatch"]), 1)
         validate_schema_value(out["delPol"], SCHEMAS["BackupPolicyDeleteResponse"], "/manage/backup-policies")
         validate_schema_value(out["patchDel"], SCHEMAS["DailySummaryRecordDeleteResponse"], "/manage/daily-summary-records")
         validate_schema_value(out["patchRes"], SCHEMAS["DailySummaryRecordDeleteResponse"], "/manage/daily-summary-records")

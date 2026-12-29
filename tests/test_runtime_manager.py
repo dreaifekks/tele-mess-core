@@ -355,7 +355,7 @@ class TelegramRuntimeManagerTest(unittest.IsolatedAsyncioTestCase):
         resolved = stored_account_config(self.config, manager_account)
 
         self.assertEqual(resolved.account_id, "saved")
-        self.assertEqual(resolved.session_dir, self.root / "managed-sessions")
+        self.assertEqual(resolved.session_dir, self.root.resolve() / "managed-sessions")
 
     async def test_start_only_registers_telegram_management_accounts(self) -> None:
         self.store.upsert_account(

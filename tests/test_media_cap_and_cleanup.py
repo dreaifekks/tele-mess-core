@@ -603,15 +603,33 @@ class MediaCapAndCleanupTest(StorageArchiveTestBase):
                 ),
                 event_type="new",
             )
+            store.upsert_message(
+                MessageRecord(
+                    source=SOURCE_TELEGRAM,
+                    account_id="acc",
+                    chat_id=77,
+                    message_id=2,
+                    sent_at="2026-12-18T00:01:00+00:00",
+                    text="with symlinked media",
+                    has_media=True,
+                    media_kind="photo",
+                ),
+                event_type="new",
+            )
             media_dir = root / "media" / "acc" / "77"
             media_dir.mkdir(parents=True, exist_ok=True)
             late_pub = media_dir / "1_0.jpg"
             late_pub.write_bytes(b"freshly-published-photo")
+            symlink_pub = media_dir / "2_%_0.jpg"
+            symlink_pub.write_bytes(b"symlink-aliased-photo")
+            alias_dir = root / "media-alias"
+            os.symlink(media_dir, alias_dir)
 
             orig_act = store.act_on_unreferenced_media_candidate
 
             def race_publish_before_act(file_path: str, **kwargs: object) -> bool:
-                if Path(file_path).resolve() == late_pub.resolve():
+                resolved = Path(file_path).resolve()
+                if resolved == late_pub.resolve():
                     store.upsert_media_file(
                         MediaFileRecord(
                             source=SOURCE_TELEGRAM,
@@ -625,6 +643,20 @@ class MediaCapAndCleanupTest(StorageArchiveTestBase):
                             file_size=late_pub.stat().st_size,
                         )
                     )
+                elif resolved == symlink_pub.resolve():
+                    store.upsert_media_file(
+                        MediaFileRecord(
+                            source=SOURCE_TELEGRAM,
+                            account_id="acc",
+                            chat_id=77,
+                            message_id=2,
+                            file_index=0,
+                            file_path=str(alias_dir / symlink_pub.name),
+                            media_kind="photo",
+                            mime_type="image/jpeg",
+                            file_size=symlink_pub.stat().st_size,
+                        )
+                    )
                 return orig_act(file_path, **kwargs)  # type: ignore[arg-type]
 
             with mock.patch.object(store, "act_on_unreferenced_media_candidate", side_effect=race_publish_before_act):
@@ -634,7 +666,9 @@ class MediaCapAndCleanupTest(StorageArchiveTestBase):
                     dry_run=False,
                 )
             self.assertEqual(res["unreferenced"]["acted_count"], 0)
+            self.assertEqual(len(store.list_media_files(account_id="acc")), 2)
             self.assertTrue(late_pub.is_file(), "Newly published media_files attachment must not be deleted")
+            self.assertTrue(symlink_pub.is_file(), "Symlink-aliased media_files attachment must not be deleted")
             store.close()
 
     def test_backfill_newer_edit_policy_disabled_and_oversized_media(self) -> None:

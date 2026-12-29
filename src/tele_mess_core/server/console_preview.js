@@ -476,6 +476,11 @@
     );
   }
 
+  function filterByAccount(items, url) {
+    const accountId = (url.searchParams.get('account_id') || '').trim();
+    return accountId ? items.filter((item) => item.account_id === accountId) : items;
+  }
+
   async function previewApi(path, options = {}) {
     const url = new URL(path, window.location.origin);
     const p = url.pathname;
@@ -491,7 +496,7 @@
           contract_hash: '42c5c1037d6d8994',
           openapi_url: '/openapi.json',
           markdown_url: '/docs/api.md',
-          agent_doc: 'docs/api-agents.md',
+          agent_doc: 'AGENT.md',
           endpoints: [],
           schemas: {},
         };
@@ -510,16 +515,16 @@
         return { items: store.accounts };
       case 'GET /manage/origins': {
         const showArchived = url.searchParams.get('include_archived') === 'true';
-        return { items: store.origins.filter((o) => showArchived || !o.archived_at) };
+        return { items: filterByAccount(store.origins, url).filter((o) => showArchived || !o.archived_at) };
       }
       case 'GET /manage/backup-policies':
-        return { items: store.policies };
+        return { items: filterByAccount(store.policies, url) };
       case 'GET /manage/participants':
-        return { items: store.participants };
+        return { items: filterByAccount(store.participants, url) };
       case 'GET /manage/capture-cursors':
-        return { items: store.cursors };
+        return { items: filterByAccount(store.cursors, url) };
       case 'GET /manage/operation-events':
-        return { items: store.operationEvents };
+        return { items: filterByAccount(store.operationEvents, url) };
       case 'GET /sync/media-files':
         return { items: store.media };
       case 'GET /sync/messages':
@@ -538,8 +543,56 @@
         const showDeleted = url.searchParams.get('include_deleted') === 'true';
         return { items: store.dailySummaryRecords.filter((r) => showDeleted || !r.deleted) };
       }
-      case 'GET /manage/daily-message-points':
-        return { items: store.dailyMessagePoints };
+      case 'GET /manage/daily-message-points': {
+        const date = (url.searchParams.get('date') || '').trim();
+        const accountId = (url.searchParams.get('account_id') || '').trim();
+        const importanceMinRaw = (url.searchParams.get('importance_min') || '').trim();
+        const importanceMin = importanceMinRaw ? Number(importanceMinRaw) : null;
+        const originImportantRaw = (url.searchParams.get('origin_important') || '').trim().toLowerCase();
+        const originImportant =
+          originImportantRaw === 'true' || originImportantRaw === '1'
+            ? true
+            : originImportantRaw === 'false' || originImportantRaw === '0'
+              ? false
+              : null;
+        const query = (url.searchParams.get('q') || '').trim().toLowerCase();
+        const requiredTags = [...url.searchParams.getAll('tag'), ...url.searchParams.getAll('tags')]
+          .flatMap((v) => String(v || '').split(','))
+          .map((t) => t.trim().toLowerCase())
+          .filter(Boolean);
+        const limitRaw = (url.searchParams.get('limit') || '').trim();
+        const limit = limitRaw ? Number.parseInt(limitRaw, 10) : null;
+
+        let items = store.dailyMessagePoints.filter((pt) => {
+          if (date && pt.date !== date) return false;
+          if (accountId && pt.account_id !== accountId) return false;
+          if (importanceMin !== null && Number.isFinite(importanceMin) && Number(pt.importance_score) < importanceMin) {
+            return false;
+          }
+          if (originImportant !== null && Boolean(pt.origin_important) !== originImportant) return false;
+          if (requiredTags.length) {
+            const ptTags = new Set(
+              (Array.isArray(pt.tags) ? pt.tags : String(pt.tags_csv || '').split(','))
+                .map((t) => String(t).trim().toLowerCase())
+                .filter(Boolean)
+            );
+            if (!requiredTags.every((t) => ptTags.has(t))) return false;
+          }
+          if (
+            query &&
+            ![pt.content, pt.origin_title, pt.importance_reason].some((v) =>
+              String(v || '').toLowerCase().includes(query)
+            )
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (limit !== null && Number.isFinite(limit) && limit >= 0) {
+          items = items.slice(0, limit);
+        }
+        return { items };
+      }
 
       case 'PATCH /manage/origins/important': {
         const target = findOrigin(body);
